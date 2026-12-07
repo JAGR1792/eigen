@@ -1,0 +1,21 @@
+[package]
+name = "eigen"
+version = "0.1.0"
+edition = "2021"
+description = "Cliente nativo de YouTube Music, sin Chromium"
+license = "MIT"
+publish = false
+
+[dependencies]
+gstreamer = "0.25"
+# tiny-skia, not wgpu: a music window does not need a GPU renderer, and wgpu
+# was sitting around 170 MB before a single song played.
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "web-colors", "thread-pool", "linux-theme-detection", "x11", "wayland", "image", "tokio"] }
+mpris-server = { version = "0.11", features = ["tokio"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde_json = "1"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
