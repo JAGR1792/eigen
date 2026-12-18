@@ -20,6 +20,19 @@ pub enum Icon {
     VolumeOn,
     VolumeOff,
     Repeat,
+    Settings,
+    History,
+    Cast,
+    Shuffle,
+    Download,
+    Equalizer,
+    Plugins,
+    MiniPlayer,
+    ThumbDown,
+    Plus,
+    Trash,
+    Timer,
+    MoreVert,
 }
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, color: Color32, hover_bg: bool) -> Response {
@@ -162,6 +175,96 @@ pub fn draw_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Repeat => {
             p.rect_stroke(Rect::from_center_size(c, vec2(w * 0.64, h * 0.44)), 4.0, stroke);
+        }
+        Icon::Settings => {
+            p.circle_stroke(c, w * 0.22, stroke);
+            for i in 0..6 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_3;
+                let inner = pos2(c.x + a.cos() * w * 0.26, c.y + a.sin() * h * 0.26);
+                let outer = pos2(c.x + a.cos() * w * 0.40, c.y + a.sin() * h * 0.40);
+                p.line_segment([inner, outer], stroke);
+            }
+        }
+        Icon::History => {
+            p.circle_stroke(c, w * 0.34, stroke);
+            p.line_segment([c, pos2(c.x, c.y - h * 0.18)], stroke);
+            p.line_segment([c, pos2(c.x + w * 0.14, c.y + h * 0.08)], stroke);
+        }
+        Icon::Cast => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(w * 0.72, h * 0.52)), 2.5, stroke);
+            let corner = pos2(c.x - w * 0.26, c.y + h * 0.18);
+            p.circle_filled(corner, w * 0.08, color);
+        }
+        Icon::Shuffle => {
+            p.line_segment([pos2(c.x - w * 0.36, c.y - h * 0.22), pos2(c.x - w * 0.08, c.y - h * 0.22)], stroke);
+            p.line_segment([pos2(c.x - w * 0.08, c.y - h * 0.22), pos2(c.x + w * 0.12, c.y + h * 0.22)], stroke);
+            p.line_segment([pos2(c.x + w * 0.12, c.y + h * 0.22), pos2(c.x + w * 0.34, c.y + h * 0.22)], stroke);
+            p.line_segment([pos2(c.x - w * 0.36, c.y + h * 0.22), pos2(c.x - w * 0.08, c.y + h * 0.22)], stroke);
+            p.line_segment([pos2(c.x - w * 0.08, c.y + h * 0.22), pos2(c.x + w * 0.12, c.y - h * 0.22)], stroke);
+            p.line_segment([pos2(c.x + w * 0.12, c.y - h * 0.22), pos2(c.x + w * 0.34, c.y - h * 0.22)], stroke);
+            p.line_segment([pos2(c.x + w * 0.24, c.y - h * 0.32), pos2(c.x + w * 0.36, c.y - h * 0.22)], stroke);
+            p.line_segment([pos2(c.x + w * 0.24, c.y + h * 0.32), pos2(c.x + w * 0.36, c.y + h * 0.22)], stroke);
+        }
+        Icon::Download => {
+            p.line_segment([pos2(c.x, c.y - h * 0.34), pos2(c.x, c.y + h * 0.14)], stroke);
+            p.line_segment([pos2(c.x - w * 0.22, c.y - h * 0.06), pos2(c.x, c.y + h * 0.16)], stroke);
+            p.line_segment([pos2(c.x + w * 0.22, c.y - h * 0.06), pos2(c.x, c.y + h * 0.16)], stroke);
+            p.line_segment([pos2(c.x - w * 0.32, c.y + h * 0.32), pos2(c.x + w * 0.32, c.y + h * 0.32)], stroke);
+        }
+        Icon::Equalizer => {
+            for (dx, top, bot) in [(-0.28_f32, -0.10, 0.32), (0.0, -0.34, 0.32), (0.28, -0.22, 0.32)] {
+                let x = c.x + w * dx;
+                p.line_segment([pos2(x, c.y + h * top), pos2(x, c.y + h * bot)], stroke);
+            }
+        }
+        Icon::Plugins => {
+            let r = w * 0.24;
+            p.rect_stroke(Rect::from_center_size(pos2(c.x, c.y + h * 0.06), vec2(r * 2.0, r * 1.6)), 3.0, stroke);
+            p.line_segment([pos2(c.x - w * 0.14, c.y - h * 0.14), pos2(c.x - w * 0.14, c.y - h * 0.36)], stroke);
+            p.line_segment([pos2(c.x + w * 0.14, c.y - h * 0.14), pos2(c.x + w * 0.14, c.y - h * 0.36)], stroke);
+            p.line_segment([pos2(c.x, c.y + h * 0.26), pos2(c.x, c.y + h * 0.38)], stroke);
+        }
+        Icon::MiniPlayer => {
+            p.rect_stroke(Rect::from_center_size(c, vec2(w * 0.76, h * 0.56)), 2.5, stroke);
+            p.rect_filled(
+                Rect::from_min_max(pos2(c.x + w * 0.02, c.y + h * 0.02), pos2(c.x + w * 0.32, c.y + h * 0.22)),
+                1.5,
+                color,
+            );
+        }
+        Icon::ThumbDown => {
+            p.rect_stroke(
+                Rect::from_min_max(pos2(c.x - w * 0.26, c.y - h * 0.28), pos2(c.x + w * 0.12, c.y + h * 0.06)),
+                2.0,
+                stroke,
+            );
+            p.line_segment([pos2(c.x - w * 0.02, c.y + h * 0.08), pos2(c.x - w * 0.10, c.y + h * 0.34)], stroke);
+            p.line_segment([pos2(c.x + w * 0.28, c.y - h * 0.28), pos2(c.x + w * 0.28, c.y + h * 0.06)], stroke);
+        }
+        Icon::Plus => {
+            p.line_segment([pos2(c.x - w * 0.32, c.y), pos2(c.x + w * 0.32, c.y)], stroke);
+            p.line_segment([pos2(c.x, c.y - h * 0.32), pos2(c.x, c.y + h * 0.32)], stroke);
+        }
+        Icon::Trash => {
+            p.line_segment([pos2(c.x - w * 0.32, c.y - h * 0.22), pos2(c.x + w * 0.32, c.y - h * 0.22)], stroke);
+            p.rect_stroke(
+                Rect::from_min_max(pos2(c.x - w * 0.22, c.y - h * 0.22), pos2(c.x + w * 0.22, c.y + h * 0.32)),
+                2.0,
+                stroke,
+            );
+            p.line_segment([pos2(c.x - w * 0.10, c.y - h * 0.32), pos2(c.x + w * 0.10, c.y - h * 0.32)], stroke);
+        }
+        Icon::Timer => {
+            p.circle_stroke(pos2(c.x, c.y + h * 0.04), w * 0.32, stroke);
+            p.line_segment([pos2(c.x - w * 0.12, c.y - h * 0.34), pos2(c.x + w * 0.12, c.y - h * 0.34)], stroke);
+            p.line_segment([pos2(c.x, c.y + h * 0.04), pos2(c.x, c.y - h * 0.14)], stroke);
+            p.line_segment([pos2(c.x, c.y + h * 0.04), pos2(c.x + w * 0.14, c.y + h * 0.10)], stroke);
+        }
+        Icon::MoreVert => {
+            let r = (w * 0.08).max(1.5);
+            for dy in [-0.28_f32, 0.0, 0.28] {
+                p.circle_filled(pos2(c.x, c.y + h * dy), r, color);
+            }
         }
     }
 }
