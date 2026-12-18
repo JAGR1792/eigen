@@ -51,6 +51,16 @@ pub struct Track {
     pub duration_label: String,
     pub length: Duration,
     pub thumbnail: String,
+    #[serde(default)]
+    pub artist_id: Option<String>,
+    #[serde(default)]
+    pub album_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoodChip {
+    pub label: String,
+    pub params: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,15 +72,17 @@ pub struct ArtistPage {
     pub shelves: Vec<Shelf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LyricsPage {
     pub text: String,
     pub source: String,
+    pub timed: Vec<(f64, String)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LikeStatus {
     Like,
+    Dislike,
     Indifferent,
 }
 
@@ -81,6 +93,38 @@ pub struct PlaylistPage {
     pub subtitle: String,
     pub thumbnail: String,
     pub tracks: Vec<Track>,
+    pub continuation: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumPage {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub artist_id: Option<String>,
+    pub year: String,
+    pub subtitle: String,
+    pub thumbnail: String,
+    pub tracks: Vec<Track>,
+    pub continuation: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoodGenreCategory {
+    pub label: String,
+    pub params: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PagedTracks {
+    pub tracks: Vec<Track>,
+    pub continuation: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PagedShelves {
+    pub shelves: Vec<Shelf>,
+    pub continuation: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,9 +154,20 @@ pub struct YtMusicClient {
 
 impl YtMusicClient {
     pub fn new(lang: impl Into<String>) -> Result<Self, ApiError> {
-        let http = reqwest::Client::builder()
+        Self::with_options(lang, "")
+    }
+
+    pub fn with_options(lang: impl Into<String>, proxy: &str) -> Result<Self, ApiError> {
+        let mut builder = reqwest::Client::builder()
             .user_agent(WEB_UA)
-            .timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(20));
+        let p = proxy.trim();
+        if !p.is_empty() {
+            let pr = reqwest::Proxy::all(p)
+                .map_err(|e| ApiError::Network(format!("Proxy inválido: {e}")))?;
+            builder = builder.proxy(pr);
+        }
+        let http = builder
             .build()
             .map_err(|e| ApiError::Network(e.to_string()))?;
         Ok(Self {
@@ -189,13 +244,70 @@ impl YtMusicClient {
         &self,
         creds: Option<&AuthCreds>,
     ) -> Result<(Vec<Shelf>, Vec<String>), ApiError> {
+        let (shelves, chips) = self.home_with_mood_chips(creds).await?;
+        Ok((shelves, chips.into_iter().map(|c| c.label).collect()))
+    }
+
+    pub async fn home_with_mood_chips(
+        &self,
+        creds: Option<&AuthCreds>,
+    ) -> Result<(Vec<Shelf>, Vec<MoodChip>), ApiError> {
         let body = json!({ "context": self.context(), "browseId": "FEmusic_home" });
         let val = self.post_innertube("browse", body, creds).await?;
-        Ok((parse_shelves(&val), parse_home_moods(&val)))
+        Ok((parse_shelves(&val), parse_home_mood_chips(&val)))
+    }
+
+    pub async fn home_by_mood(
+        &self,
+        params: &str,
+        creds: Option<&AuthCreds>,
+    ) -> Result<Vec<Shelf>, ApiError> {
+        let body = json!({
+            "context": self.context(),
+            "browseId": "FEmusic_home",
+            "params": params
+        });
+        let val = self.post_innertube("browse", body, creds).await?;
+        Ok(parse_shelves(&val))
     }
 
     pub async fn explore(&self, creds: Option<&AuthCreds>) -> Result<Vec<Shelf>, ApiError> {
         let body = json!({ "context": self.context(), "browseId": "FEmusic_explore" });
+        let val = self.post_innertube("browse", body, creds).await?;
+        Ok(parse_shelves(&val))
+    }
+
+    pub async fn explore_new_releases(&self, creds: Option<&AuthCreds>) -> Result<Vec<Shelf>, ApiError> {
+        let body = json!({ "context": self.context(), "browseId": "FEmusic_new_releases" });
+        let val = self.post_innertube("browse", body, creds).await?;
+        Ok(parse_shelves(&val))
+    }
+
+    pub async fn explore_charts(&self, creds: Option<&AuthCreds>) -> Result<Vec<Shelf>, ApiError> {
+        let body = json!({ "context": self.context(), "browseId": "FEmusic_charts" });
+        let val = self.post_innertube("browse", body, creds).await?;
+        Ok(parse_shelves(&val))
+    }
+
+    pub async fn explore_moods_and_genres(
+        &self,
+        creds: Option<&AuthCreds>,
+    ) -> Result<Vec<MoodGenreCategory>, ApiError> {
+        let body = json!({ "context": self.context(), "browseId": "FEmusic_moods_and_genres" });
+        let val = self.post_innertube("browse", body, creds).await?;
+        Ok(parse_mood_categories(&val))
+    }
+
+    pub async fn explore_mood_category(
+        &self,
+        params: &str,
+        creds: Option<&AuthCreds>,
+    ) -> Result<Vec<Shelf>, ApiError> {
+        let body = json!({
+            "context": self.context(),
+            "browseId": "FEmusic_moods_and_genres_category",
+            "params": params
+        });
         let val = self.post_innertube("browse", body, creds).await?;
         Ok(parse_shelves(&val))
     }
@@ -209,16 +321,61 @@ impl YtMusicClient {
             .collect())
     }
 
+    pub async fn library_albums(&self, creds: &AuthCreds) -> Result<Vec<CatalogItem>, ApiError> {
+        let body = json!({ "context": self.context(), "browseId": "FEmusic_liked_albums" });
+        let val = self.post_innertube("browse", body, Some(creds)).await?;
+        Ok(parse_shelves(&val)
+            .into_iter()
+            .flat_map(|s| s.items)
+            .collect())
+    }
+
+    pub async fn library_artists(&self, creds: &AuthCreds) -> Result<Vec<CatalogItem>, ApiError> {
+        let body = json!({ "context": self.context(), "browseId": "FEmusic_library_corpus_track_artists" });
+        let val = self.post_innertube("browse", body, Some(creds)).await?;
+        Ok(parse_shelves(&val)
+            .into_iter()
+            .flat_map(|s| s.items)
+            .collect())
+    }
+
     pub async fn liked_songs(&self, creds: &AuthCreds) -> Result<Vec<Track>, ApiError> {
+        Ok(self.liked_songs_paged(creds).await?.tracks)
+    }
+
+    pub async fn liked_songs_paged(&self, creds: &AuthCreds) -> Result<PagedTracks, ApiError> {
         let body = json!({ "context": self.context(), "browseId": "FEmusic_liked_videos" });
         let val = self.post_innertube("browse", body, Some(creds)).await?;
-        Ok(parse_track_list(&val))
+        Ok(PagedTracks {
+            tracks: parse_track_list(&val),
+            continuation: extract_continuation(&val),
+        })
     }
 
     pub async fn history(&self, creds: &AuthCreds) -> Result<Vec<Track>, ApiError> {
+        Ok(self.history_paged(creds).await?.tracks)
+    }
+
+    pub async fn history_paged(&self, creds: &AuthCreds) -> Result<PagedTracks, ApiError> {
         let body = json!({ "context": self.context(), "browseId": "FEmusic_history" });
         let val = self.post_innertube("browse", body, Some(creds)).await?;
-        Ok(parse_track_list(&val))
+        Ok(PagedTracks {
+            tracks: parse_track_list(&val),
+            continuation: extract_continuation(&val),
+        })
+    }
+
+    pub async fn browse_tracks_continuation(
+        &self,
+        token: &str,
+        creds: Option<&AuthCreds>,
+    ) -> Result<PagedTracks, ApiError> {
+        let body = json!({ "context": self.context(), "continuation": token });
+        let val = self.post_innertube("browse", body, creds).await?;
+        Ok(PagedTracks {
+            tracks: parse_track_list(&val),
+            continuation: extract_continuation(&val),
+        })
     }
 
     pub async fn account_name(&self, creds: &AuthCreds) -> Result<Option<String>, ApiError> {
@@ -235,11 +392,57 @@ impl YtMusicClient {
         filter: SearchFilter,
         creds: Option<&AuthCreds>,
     ) -> Result<Vec<Shelf>, ApiError> {
+        Ok(self.search_paged(query, filter, creds).await?.shelves)
+    }
+
+    pub async fn search_paged(
+        &self,
+        query: &str,
+        filter: SearchFilter,
+        creds: Option<&AuthCreds>,
+    ) -> Result<PagedShelves, ApiError> {
         let mut body = json!({ "context": self.context(), "query": query });
         if let Some(params) = filter.params() {
             body["params"] = json!(params);
         }
         let val = self.post_innertube("search", body, creds).await?;
+        Ok(PagedShelves {
+            shelves: parse_shelves(&val),
+            continuation: extract_continuation(&val),
+        })
+    }
+
+    pub async fn search_continuation(
+        &self,
+        token: &str,
+        creds: Option<&AuthCreds>,
+    ) -> Result<PagedShelves, ApiError> {
+        let body = json!({ "context": self.context(), "continuation": token });
+        let val = self.post_innertube("search", body, creds).await?;
+        Ok(PagedShelves {
+            shelves: parse_shelves(&val),
+            continuation: extract_continuation(&val),
+        })
+    }
+
+    pub async fn album(&self, id: &str, creds: Option<&AuthCreds>) -> Result<AlbumPage, ApiError> {
+        let body = json!({ "context": self.context(), "browseId": id });
+        let val = self.post_innertube("browse", body, creds).await?;
+        Ok(parse_album_page(id, &val))
+    }
+
+    pub async fn related_shelves(
+        &self,
+        video_id: &str,
+        creds: Option<&AuthCreds>,
+    ) -> Result<Vec<Shelf>, ApiError> {
+        let next_body = json!({ "context": self.context(), "videoId": video_id });
+        let next_val = self.post_innertube("next", next_body, creds).await?;
+        let Some(bid) = find_tab_browse_id(&next_val, "MPTRt") else {
+            return Ok(Vec::new());
+        };
+        let body = json!({ "context": self.context(), "browseId": bid });
+        let val = self.post_innertube("browse", body, creds).await?;
         Ok(parse_shelves(&val))
     }
 
@@ -302,14 +505,28 @@ impl YtMusicClient {
         };
         let browse_body = json!({ "context": self.context(), "browseId": bid });
         let val = self.post_innertube("browse", browse_body, creds).await?;
+        let timed = parse_timed_lyrics_data(&val);
         let text = text_runs(
             val.pointer("/contents/sectionListRenderer/contents/0/musicDescriptionShelfRenderer/description"),
-        );
+        )
+        .or_else(|| {
+            (!timed.is_empty()).then(|| {
+                timed
+                    .iter()
+                    .map(|(_, l)| l.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        });
         let source = text_runs(
             val.pointer("/contents/sectionListRenderer/contents/0/musicDescriptionShelfRenderer/footer"),
         )
         .unwrap_or_default();
-        Ok(text.map(|t| LyricsPage { text: t, source }))
+        Ok(text.map(|t| LyricsPage {
+            text: t,
+            source,
+            timed,
+        }))
     }
 
     pub async fn rate_song(
@@ -320,6 +537,7 @@ impl YtMusicClient {
     ) -> Result<LikeStatus, ApiError> {
         let endpoint = match status {
             LikeStatus::Like => "like/like",
+            LikeStatus::Dislike => "like/dislike",
             LikeStatus::Indifferent => "like/removelike",
         };
         let body = json!({
@@ -328,6 +546,62 @@ impl YtMusicClient {
         });
         let _ = self.post_innertube(endpoint, body, Some(creds)).await?;
         Ok(status)
+    }
+
+    pub async fn create_playlist(
+        &self,
+        title: &str,
+        description: &str,
+        privacy: &str,
+        creds: &AuthCreds,
+    ) -> Result<String, ApiError> {
+        let body = json!({
+            "context": self.context(),
+            "title": title,
+            "description": description,
+            "privacyStatus": privacy
+        });
+        let val = self.post_innertube("playlist/create", body, Some(creds)).await?;
+        val.get("playlistId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| ApiError::Parse("InnerTube no devolvió playlistId".into()))
+    }
+
+    pub async fn add_to_playlist(
+        &self,
+        playlist_id: &str,
+        video_id: &str,
+        creds: &AuthCreds,
+    ) -> Result<(), ApiError> {
+        let clean_id = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+        let body = json!({
+            "context": self.context(),
+            "playlistId": clean_id,
+            "actions": [{
+                "action": "ACTION_ADD_VIDEO",
+                "addedVideoId": video_id
+            }]
+        });
+        let _ = self
+            .post_innertube("browse/edit_playlist", body, Some(creds))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn search_suggestions(
+        &self,
+        input: &str,
+        creds: Option<&AuthCreds>,
+    ) -> Result<Vec<String>, ApiError> {
+        let body = json!({
+            "context": self.context(),
+            "input": input
+        });
+        let val = self
+            .post_innertube("music/get_search_suggestions", body, creds)
+            .await?;
+        Ok(parse_search_suggestions(&val))
     }
 
     pub async fn thumbnail_bytes(&self, url: &str) -> Option<Vec<u8>> {
@@ -343,13 +617,47 @@ impl YtMusicClient {
 }
 
 pub fn parse_home_moods(root: &Value) -> Vec<String> {
-    let mut out = Vec::new();
+    parse_home_mood_chips(root)
+        .into_iter()
+        .map(|c| c.label)
+        .collect()
+}
+
+pub fn parse_home_mood_chips(root: &Value) -> Vec<MoodChip> {
+    let mut out: Vec<MoodChip> = Vec::new();
     let chips = root.pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/header/chipCloudRenderer/chips");
     if let Some(arr) = chips.and_then(Value::as_array) {
         for chip in arr {
             if let Some(label) = text_runs(chip.pointer("/chipCloudChipRenderer/text")) {
-                if !out.contains(&label) {
-                    out.push(label);
+                if !out.iter().any(|c| c.label == label) {
+                    let params = chip
+                        .pointer("/chipCloudChipRenderer/navigationEndpoint/browseEndpoint/params")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    out.push(MoodChip { label, params });
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_search_suggestions(root: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(contents) = root.get("contents").and_then(Value::as_array) else {
+        return out;
+    };
+    for section in contents {
+        if let Some(arr) = section
+            .pointer("/searchSuggestionsSectionRenderer/contents")
+            .and_then(Value::as_array)
+        {
+            for item in arr {
+                if let Some(text) = text_runs(item.pointer("/searchSuggestionRenderer/suggestion"))
+                {
+                    if !out.contains(&text) {
+                        out.push(text);
+                    }
                 }
             }
         }
@@ -508,6 +816,8 @@ fn parse_track_from_responsive_row(row: &Value) -> Option<Track> {
     let thumbnail = last_thumb(row.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails"))
         .unwrap_or_default();
 
+    let (artist_id, album_id) = extract_browse_ids(cols);
+
     Some(Track {
         id: video_id,
         title,
@@ -516,7 +826,34 @@ fn parse_track_from_responsive_row(row: &Value) -> Option<Track> {
         length: parse_duration_label(&duration_label),
         duration_label,
         thumbnail,
+        artist_id,
+        album_id,
     })
+}
+
+fn extract_browse_ids(cols: &[Value]) -> (Option<String>, Option<String>) {
+    let mut artist_id = None;
+    let mut album_id = None;
+    for col in cols.iter().skip(1).take(2) {
+        if let Some(runs) = col
+            .pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")
+            .and_then(Value::as_array)
+        {
+            for run in runs {
+                if let Some(bid) = run
+                    .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                    .and_then(Value::as_str)
+                {
+                    if bid.starts_with("UC") && artist_id.is_none() {
+                        artist_id = Some(bid.to_string());
+                    } else if bid.starts_with("MPRE") && album_id.is_none() {
+                        album_id = Some(bid.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (artist_id, album_id)
 }
 
 pub fn parse_playlist_page(id: &str, root: &Value) -> PlaylistPage {
@@ -544,6 +881,180 @@ pub fn parse_playlist_page(id: &str, root: &Value) -> PlaylistPage {
         subtitle,
         thumbnail,
         tracks,
+        continuation: extract_continuation(root),
+    }
+}
+
+pub fn parse_album_page(id: &str, root: &Value) -> AlbumPage {
+    let header = root
+        .pointer("/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer")
+        .or_else(|| root.pointer("/header/musicDetailHeaderRenderer"));
+    let title = header
+        .and_then(|h| text_runs(h.get("title")))
+        .unwrap_or_else(|| "Álbum".into());
+    let subtitle = header
+        .and_then(|h| text_runs(h.get("subtitle")))
+        .unwrap_or_default();
+    let mut artist = String::new();
+    let mut artist_id = None;
+    let mut year = String::new();
+    if let Some(runs) = header.and_then(|h| h.pointer("/straplineTextOne/runs").or_else(|| h.pointer("/subtitle/runs"))).and_then(Value::as_array) {
+        for run in runs {
+            let txt = run.get("text").and_then(Value::as_str).unwrap_or("").trim();
+            if let Some(bid) = run.pointer("/navigationEndpoint/browseEndpoint/browseId").and_then(Value::as_str) {
+                if bid.starts_with("UC") && artist_id.is_none() {
+                    artist_id = Some(bid.to_string());
+                    artist = txt.to_string();
+                }
+            }
+            if txt.len() == 4 && txt.bytes().all(|b| b.is_ascii_digit()) {
+                year = txt.to_string();
+            }
+        }
+    }
+    if artist.is_empty() {
+        artist = subtitle
+            .split('•')
+            .nth(1)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+    }
+    let thumbnail = header
+        .and_then(|h| {
+            last_thumb(h.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails"))
+                .or_else(|| last_thumb(h.pointer("/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails")))
+        })
+        .unwrap_or_default();
+    let mut tracks = parse_track_list(root);
+    for t in &mut tracks {
+        if t.album.is_empty() {
+            t.album = title.clone();
+        }
+        if t.artist_id.is_none() {
+            t.artist_id = artist_id.clone();
+        }
+        if t.thumbnail.is_empty() {
+            t.thumbnail = thumbnail.clone();
+        }
+    }
+    AlbumPage {
+        id: id.to_string(),
+        title,
+        artist,
+        artist_id,
+        year,
+        subtitle,
+        thumbnail,
+        tracks,
+        continuation: extract_continuation(root),
+    }
+}
+
+pub fn parse_mood_categories(root: &Value) -> Vec<MoodGenreCategory> {
+    let mut out = Vec::new();
+    collect_mood_categories(root, &mut out);
+    out
+}
+
+fn collect_mood_categories(node: &Value, out: &mut Vec<MoodGenreCategory>) {
+    match node {
+        Value::Object(map) => {
+            if let Some(btn) = map.get("musicNavigationButtonRenderer") {
+                let label = text_runs(btn.get("buttonText")).unwrap_or_default();
+                let params = btn
+                    .pointer("/clickCommand/browseEndpoint/params")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !label.is_empty() && !params.is_empty() {
+                    out.push(MoodGenreCategory { label, params });
+                }
+            }
+            for v in map.values() {
+                collect_mood_categories(v, out);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_mood_categories(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn extract_continuation(node: &Value) -> Option<String> {
+    match node {
+        Value::Object(map) => {
+            if let Some(tok) = node
+                .pointer("/nextContinuationData/continuation")
+                .and_then(Value::as_str)
+            {
+                return Some(tok.to_string());
+            }
+            if let Some(tok) = node
+                .pointer("/continuationEndpoint/continuationCommand/token")
+                .and_then(Value::as_str)
+            {
+                return Some(tok.to_string());
+            }
+            for v in map.values() {
+                if let Some(found) = extract_continuation(v) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                if let Some(found) = extract_continuation(v) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub fn parse_timed_lyrics_data(root: &Value) -> Vec<(f64, String)> {
+    let mut out = Vec::new();
+    collect_timed_lyrics(root, &mut out);
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    out
+}
+
+fn collect_timed_lyrics(node: &Value, out: &mut Vec<(f64, String)>) {
+    match node {
+        Value::Object(map) => {
+            if let Some(arr) = map.get("timedLyricsData").and_then(Value::as_array) {
+                for item in arr {
+                    let line = item
+                        .get("lyricLine")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    let start_ms: f64 = item
+                        .pointer("/cueRange/startTimeMilliseconds")
+                        .and_then(|v| v.as_str().and_then(|s| s.parse().ok()).or_else(|| v.as_f64()))
+                        .unwrap_or(-1.0);
+                    if start_ms >= 0.0 {
+                        out.push((start_ms / 1000.0, line.to_string()));
+                    }
+                }
+                return;
+            }
+            for v in map.values() {
+                collect_timed_lyrics(v, out);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_timed_lyrics(v, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -566,6 +1077,8 @@ pub fn parse_watch_tracks(root: &Value) -> Vec<Track> {
                         length: parse_duration_label(&duration_label),
                         duration_label,
                         thumbnail,
+                        artist_id: None,
+                        album_id: None,
                     });
                 }
             }
@@ -575,13 +1088,19 @@ pub fn parse_watch_tracks(root: &Value) -> Vec<Track> {
 }
 
 fn find_lyrics_browse_id(node: &Value) -> Option<String> {
+    find_tab_browse_id(node, "MPLYt")
+}
+
+fn find_tab_browse_id(node: &Value, prefix: &str) -> Option<String> {
     let tabs = node.pointer("/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs")?.as_array()?;
     for tab in tabs {
-        let bid = tab
+        if let Some(bid) = tab
             .pointer("/tabRenderer/endpoint/browseEndpoint/browseId")
-            .and_then(Value::as_str)?;
-        if bid.starts_with("MPLYt") {
-            return Some(bid.to_string());
+            .and_then(Value::as_str)
+        {
+            if bid.starts_with(prefix) {
+                return Some(bid.to_string());
+            }
         }
     }
     None
@@ -656,5 +1175,116 @@ mod tests {
     fn parses_duration_labels() {
         assert_eq!(parse_duration_label("3:45"), Duration::from_secs(225));
         assert_eq!(parse_duration_label("1:02:03"), Duration::from_secs(3723));
+    }
+
+    #[test]
+    fn parses_home_mood_chips_with_params() {
+        let val = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "header": {
+                                        "chipCloudRenderer": {
+                                            "chips": [{
+                                                "chipCloudChipRenderer": {
+                                                    "text": { "runs": [{ "text": "Energía" }] },
+                                                    "navigationEndpoint": {
+                                                        "browseEndpoint": { "params": "ggMPOg1uX1JOQWZFeDByc2Jm" }
+                                                    }
+                                                }
+                                            }]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let chips = parse_home_mood_chips(&val);
+        assert_eq!(chips.len(), 1);
+        assert_eq!(chips[0].label, "Energía");
+        assert_eq!(chips[0].params.as_deref(), Some("ggMPOg1uX1JOQWZFeDByc2Jm"));
+    }
+
+    #[test]
+    fn parses_search_suggestions_and_browse_ids() {
+        let sug_json = json!({
+            "contents": [{
+                "searchSuggestionsSectionRenderer": {
+                    "contents": [
+                        { "searchSuggestionRenderer": { "suggestion": { "runs": [{ "text": "daft punk" }] } } },
+                        { "searchSuggestionRenderer": { "suggestion": { "runs": [{ "text": "daft punk alive" }] } } }
+                    ]
+                }
+            }]
+        });
+        let list = parse_search_suggestions(&sug_json);
+        assert_eq!(list, vec!["daft punk", "daft punk alive"]);
+
+        let row = json!({
+            "playlistItemData": { "videoId": "abc123def45" },
+            "flexColumns": [
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Song" }] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Artist", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC123456" } } }] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "Album", "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_999" } } }] } } }
+            ]
+        });
+        let tr = parse_track_from_responsive_row(&row).expect("track");
+        assert_eq!(tr.artist_id.as_deref(), Some("UC123456"));
+        assert_eq!(tr.album_id.as_deref(), Some("MPREb_999"));
+    }
+
+    #[test]
+    fn parses_album_page_continuation_moods_and_timed_lyrics() {
+        let album_json = json!({
+            "header": {
+                "musicDetailHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Discovery" }] },
+                    "subtitle": { "runs": [
+                        { "text": "Álbum" },
+                        { "text": " • " },
+                        { "text": "Daft Punk", "navigationEndpoint": { "browseEndpoint": { "browseId": "UC_DP" } } },
+                        { "text": " • " },
+                        { "text": "2001" }
+                    ]}
+                }
+            },
+            "continuations": [{ "nextContinuationData": { "continuation": "TOK_NEXT_1" } }]
+        });
+        let page = parse_album_page("MPREb_123", &album_json);
+        assert_eq!(page.title, "Discovery");
+        assert_eq!(page.artist, "Daft Punk");
+        assert_eq!(page.artist_id.as_deref(), Some("UC_DP"));
+        assert_eq!(page.year, "2001");
+        assert_eq!(page.continuation.as_deref(), Some("TOK_NEXT_1"));
+
+        let moods = json!({
+            "items": [{
+                "musicNavigationButtonRenderer": {
+                    "buttonText": { "runs": [{ "text": "Rock" }] },
+                    "clickCommand": { "browseEndpoint": { "params": "ggMPOg1uX1JPQ0s" } }
+                }
+            }]
+        });
+        let cats = parse_mood_categories(&moods);
+        assert_eq!(cats.len(), 1);
+        assert_eq!(cats[0].label, "Rock");
+
+        let timed_val = json!({
+            "contents": {
+                "elementRenderer": {
+                    "timedLyricsData": [
+                        { "lyricLine": "One more time", "cueRange": { "startTimeMilliseconds": "1500" } }
+                    ]
+                }
+            }
+        });
+        let timed = parse_timed_lyrics_data(&timed_val);
+        assert_eq!(timed, vec![(1.5, "One more time".to_string())]);
     }
 }
