@@ -203,3 +203,103 @@ pub fn process_ram_mb() -> Option<f64> {
         None
     }
 }
+
+pub fn send_desktop_notification(title: &str, body: &str) {
+    let title = title.to_string();
+    let body = body.to_string();
+    std::thread::spawn(move || {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("notify-send")
+                .args(["-a", "Eigen", "-i", "audio-x-generic", &title, &body])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!(
+                "display notification \"{}\" with title \"{}\"",
+                esc(&body),
+                esc(&title)
+            );
+            let _ = std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let esc = |s: &str| s.replace('\'', "''");
+            let ps = format!(
+                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+                $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
+                $n = $t.GetElementsByTagName('text'); $n[0].AppendChild($t.CreateTextNode('{}')) > $null; $n[1].AppendChild($t.CreateTextNode('{}')) > $null; \
+                [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Eigen').Show([Windows.UI.Notifications.ToastNotification]::new($t))",
+                esc(&title),
+                esc(&body)
+            );
+            let _ = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (title, body);
+        }
+    });
+}
+
+/// Bloqueo de instancia única ligero basado en puerto loopback local reservado (`127.0.0.1:47291`).
+pub struct SingleInstanceGuard {
+    _listener: std::net::TcpListener,
+}
+
+pub fn acquire_single_instance_lock() -> Option<SingleInstanceGuard> {
+    std::net::TcpListener::bind("127.0.0.1:47291")
+        .ok()
+        .map(|l| SingleInstanceGuard { _listener: l })
+}
+
+static DEBUG_LOG_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+pub fn init_debug_log() {
+    let dir = std::env::var("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+            std::path::PathBuf::from(home).join(".local/state")
+        })
+        .join("eigen");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("eigen.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 2 * 1024 * 1024 {
+            let _ = std::fs::rename(&path, dir.join("eigen.log.1"));
+        }
+    }
+    let _ = DEBUG_LOG_PATH.set(path);
+    log_debug("eigen debug log iniciado");
+}
+
+pub fn log_debug(msg: &str) {
+    let Some(path) = DEBUG_LOG_PATH.get() else {
+        return;
+    };
+    use std::io::Write;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}

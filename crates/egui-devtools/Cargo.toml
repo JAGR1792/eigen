@@ -1,0 +1,9 @@
+[package]
+name = "egui-devtools"
+version = "0.1.0"
+edition = "2021"
+description = "Inspector, editor de estilos, memoria, texturas y métricas de rendimiento reutilizable para egui/eframe"
+license = "MIT"
+
+[dependencies]
+egui = "0.29"
