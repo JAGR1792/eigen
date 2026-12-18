@@ -1,0 +1,448 @@
+//! Resolución de streams de audio de YouTube con cascada multi-cliente
+//! (`IOS` → `ANDROID_VR` → `ANDROID` → `TVHTML5_SIMPLY_EMBEDDED_PLAYER`),
+//! soporte de `adaptiveFormats` de solo audio, diagnóstico explícito de `signatureCipher`
+//! y caché LRU multiplataforma en disco.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::error::PlayerError;
+
+pub const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InnerTubePlayerClient {
+    Ios,
+    AndroidVr,
+    Android,
+    TvEmbedded,
+}
+
+impl InnerTubePlayerClient {
+    pub const CASCADE: [Self; 4] = [
+        Self::Ios,
+        Self::AndroidVr,
+        Self::Android,
+        Self::TvEmbedded,
+    ];
+
+    fn client_name(self) -> &'static str {
+        match self {
+            Self::Ios => "IOS",
+            Self::AndroidVr => "ANDROID_VR",
+            Self::Android => "ANDROID",
+            Self::TvEmbedded => "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+        }
+    }
+
+    fn client_version(self) -> &'static str {
+        match self {
+            Self::Ios => "20.10.4",
+            Self::AndroidVr => "1.60.19",
+            Self::Android => "21.26.364",
+            Self::TvEmbedded => "2.0",
+        }
+    }
+
+    fn client_id_header(self) -> &'static str {
+        match self {
+            Self::Ios => "5",
+            Self::AndroidVr => "28",
+            Self::Android => "3",
+            Self::TvEmbedded => "85",
+        }
+    }
+
+    fn user_agent(self) -> &'static str {
+        match self {
+            Self::Ios => "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
+            Self::AndroidVr => "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            Self::Android => "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip",
+            Self::TvEmbedded => "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
+        }
+    }
+
+    fn payload(self, video_id: &str) -> Value {
+        let mut client = json!({
+            "clientName": self.client_name(),
+            "clientVersion": self.client_version(),
+            "hl": "es",
+            "gl": "US"
+        });
+        match self {
+            Self::Ios => {
+                client["deviceMake"] = json!("Apple");
+                client["deviceModel"] = json!("iPhone16,2");
+                client["osName"] = json!("iPhone");
+                client["osVersion"] = json!("18.3.2.22D82");
+            }
+            Self::AndroidVr => {
+                client["androidSdkVersion"] = json!(32);
+                client["osName"] = json!("Android");
+                client["osVersion"] = json!("12L");
+            }
+            Self::Android => {
+                client["androidSdkVersion"] = json!(30);
+                client["userAgent"] = json!(self.user_agent());
+                client["osName"] = json!("Android");
+                client["osVersion"] = json!("11");
+            }
+            Self::TvEmbedded => {
+                client["clientScreen"] = json!("EMBED");
+            }
+        }
+        let mut body = json!({
+            "context": { "client": client },
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true
+        });
+        if self == Self::TvEmbedded {
+            body["context"]["thirdParty"] = json!({ "embedUrl": "https://music.youtube.com/" });
+        }
+        body
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedStream {
+    pub url: String,
+    pub user_agent: String,
+    pub mime_type: String,
+    pub itag: u64,
+    pub client: InnerTubePlayerClient,
+}
+
+/// Selecciona el mejor stream reproducible de una respuesta `/player` de InnerTube.
+/// Prioriza `adaptiveFormats` de solo audio (`itag` 140/139/251) y usa `formats` (`18`) como fallback.
+pub fn select_playable_stream(
+    payload: &Value,
+    client: InnerTubePlayerClient,
+) -> Result<ResolvedStream, PlayerError> {
+    candidate_streams(payload, client)
+        .map(|mut list| list.remove(0))
+}
+
+/// Devuelve los streams candidatos ordenados por prioridad (solo audio primero, luego muxed).
+pub fn candidate_streams(
+    payload: &Value,
+    client: InnerTubePlayerClient,
+) -> Result<Vec<ResolvedStream>, PlayerError> {
+    let status = payload
+        .pointer("/playabilityStatus/status")
+        .and_then(Value::as_str)
+        .unwrap_or("ERROR");
+    if status != "OK" {
+        let reason = payload
+            .pointer("/playabilityStatus/reason")
+            .and_then(Value::as_str)
+            .unwrap_or("sin detalle")
+            .to_string();
+        return Err(PlayerError::Unplayable { reason });
+    }
+
+    let adaptive = payload
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let muxed = payload
+        .pointer("/streamingData/formats")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut out = Vec::new();
+
+    // 1. Solo audio directo en adaptiveFormats (AAC m4a itag 140/139 o Opus webm itag 251)
+    let preferred_itags = [140u64, 251, 139, 250, 249];
+    for target in preferred_itags {
+        if let Some(f) = adaptive.iter().find(|f| {
+            f.get("itag").and_then(Value::as_u64) == Some(target)
+                && f.get("url").and_then(Value::as_str).is_some()
+        }) {
+            out.push(build_resolved(f, client));
+        }
+    }
+
+    // 2. Fallback a formats muxed con URL directa (itag 18 primero)
+    if let Some(f) = muxed
+        .iter()
+        .find(|f| f.get("itag").and_then(Value::as_u64) == Some(18) && f.get("url").is_some())
+    {
+        out.push(build_resolved(f, client));
+    }
+    for f in muxed {
+        if f.get("url").and_then(Value::as_str).is_some() {
+            let r = build_resolved(f, client);
+            if !out.iter().any(|x| x.itag == r.itag) {
+                out.push(r);
+            }
+        }
+    }
+
+    if !out.is_empty() {
+        return Ok(out);
+    }
+
+    let has_cipher = adaptive
+        .iter()
+        .chain(muxed.iter())
+        .any(|f| f.get("signatureCipher").is_some() || f.get("cipher").is_some());
+    if has_cipher {
+        return Err(PlayerError::SignatureCipherRequired);
+    }
+
+    Err(PlayerError::Unplayable {
+        reason: "no hay formatos con URL directa".into(),
+    })
+}
+
+fn build_resolved(f: &Value, client: InnerTubePlayerClient) -> ResolvedStream {
+    ResolvedStream {
+        url: f.get("url").and_then(Value::as_str).unwrap_or_default().to_string(),
+        user_agent: client.user_agent().to_string(),
+        mime_type: f
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or("audio/mp4")
+            .to_string(),
+        itag: f.get("itag").and_then(Value::as_u64).unwrap_or(0),
+        client,
+    }
+}
+
+pub async fn resolve_and_cache(
+    video_id: &str,
+    access_token: Option<&str>,
+) -> Result<PathBuf, PlayerError> {
+    if !valid_video_id(video_id) {
+        return Err(PlayerError::InvalidVideoId);
+    }
+
+    let cache_file = cache_dir().join(format!("{video_id}.audio"));
+    if let Ok(meta) = tokio::fs::metadata(&cache_file).await {
+        if meta.len() > 10_000 {
+            return Ok(cache_file);
+        }
+    }
+
+    let http = reqwest::Client::builder()
+        .http1_only()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| PlayerError::Download(e.to_string()))?;
+
+    let dl_http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| PlayerError::Download(e.to_string()))?;
+
+    let mut last_err = PlayerError::Unplayable {
+        reason: "sin respuesta".into(),
+    };
+
+    for client in InnerTubePlayerClient::CASCADE {
+        let mut req = http
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("user-agent", client.user_agent())
+            .header("x-youtube-client-name", client.client_id_header())
+            .header("x-youtube-client-version", client.client_version())
+            .json(&client.payload(video_id));
+        if let Some(tok) = access_token {
+            if client != InnerTubePlayerClient::TvEmbedded {
+                req = req.bearer_auth(tok);
+            }
+        }
+        let Ok(resp) = req.send().await else {
+            continue;
+        };
+        let Ok(payload) = resp.json::<Value>().await else {
+            continue;
+        };
+        match candidate_streams(&payload, client) {
+            Ok(streams) => {
+                for stream in streams {
+                    match download_to_cache(&dl_http, &stream, &cache_file).await {
+                        Ok(()) => {
+                            prune_lru_cache(&cache_dir(), MAX_CACHE_BYTES, Some(&cache_file));
+                            return Ok(cache_file);
+                        }
+                        Err(e) => {
+                            last_err = e;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+
+    if access_token.is_none() {
+        if let PlayerError::Download(ref msg) = last_err {
+            if msg.contains("403") {
+                return Err(PlayerError::Unplayable {
+                    reason: "YouTube bloqueó la descarga completa sin sesión. Inicia sesión con Google en «Cuenta».".into(),
+                });
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
+async fn get_range_following_redirects(
+    http: &reqwest::Client,
+    initial_url: &str,
+    user_agent: &str,
+    range: Option<&str>,
+) -> Result<reqwest::Response, PlayerError> {
+    let mut url = initial_url.to_string();
+    for _ in 0..5 {
+        let mut req = http.get(&url).header("user-agent", user_agent);
+        if let Some(r) = range {
+            req = req.header("range", r);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| PlayerError::Download(e.to_string()))?;
+        if resp.status().is_redirection() {
+            if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
+                url = loc.to_string();
+                continue;
+            }
+        }
+        return Ok(resp);
+    }
+    Err(PlayerError::Download("demasiadas redirecciones CDN".into()))
+}
+
+async fn download_to_cache(
+    http: &reqwest::Client,
+    stream: &ResolvedStream,
+    dest: &Path,
+) -> Result<(), PlayerError> {
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| PlayerError::Download(e.to_string()))?;
+    }
+
+    let probe = get_range_following_redirects(
+        http,
+        &stream.url,
+        &stream.user_agent,
+        Some("bytes=0-1023"),
+    )
+    .await?;
+
+    if !probe.status().is_success() {
+        return Err(PlayerError::Download(format!("CDN probe HTTP {}", probe.status())));
+    }
+
+    let total = probe
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.rsplit('/').next()?.parse::<u64>().ok());
+
+    let tmp = dest.with_extension("partial");
+    let range_hdr = total
+        .filter(|&n| n > 0)
+        .map(|n| format!("bytes=0-{}", n - 1));
+    let mut resp = get_range_following_redirects(
+        http,
+        &stream.url,
+        &stream.user_agent,
+        range_hdr.as_deref(),
+    )
+    .await?;
+    if !resp.status().is_success() {
+        return Err(PlayerError::Download(format!("CDN HTTP {}", resp.status())));
+    }
+
+    let mut file = tokio::fs::File::create(&tmp)
+        .await
+        .map_err(|e| PlayerError::Download(e.to_string()))?;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| PlayerError::Download(e.to_string()))?
+    {
+        tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
+            .await
+            .map_err(|e| PlayerError::Download(e.to_string()))?;
+    }
+    tokio::io::AsyncWriteExt::flush(&mut file)
+        .await
+        .map_err(|e| PlayerError::Download(e.to_string()))?;
+
+    tokio::fs::rename(&tmp, dest)
+        .await
+        .map_err(|e| PlayerError::Download(e.to_string()))?;
+    Ok(())
+}
+
+pub fn valid_video_id(id: &str) -> bool {
+    let len = id.len();
+    (8..=16).contains(&len)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn cache_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local).join("eigen").join("cache");
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join("Library/Caches/eigen");
+    }
+    std::env::var("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".cache")
+        })
+        .join("eigen")
+}
+
+pub fn prune_lru_cache(dir: &Path, max_bytes: u64, keep: Option<&Path>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if keep.is_some_and(|k| k == p) {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            meta.is_file().then(|| {
+                let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                (p, meta.len(), mtime)
+            })
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, t)| *t);
+    for (p, len, _) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(p).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
