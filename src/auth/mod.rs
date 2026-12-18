@@ -37,11 +37,19 @@ pub struct OAuthConfig {
 
 impl OAuthConfig {
     pub fn from_env() -> Result<Self, AuthError> {
+        Self::from_env_or_client_id("")
+    }
+
+    pub fn from_env_or_client_id(override_id: &str) -> Result<Self, AuthError> {
         let client_id = std::env::var("GOOGLE_OAUTH_CLIENT_ID")
             .ok()
             .or_else(|| option_env!("GOOGLE_OAUTH_CLIENT_ID").map(str::to_string))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let t = override_id.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            })
             .ok_or(AuthError::MissingClientId)?;
 
         let client_secret = std::env::var("GOOGLE_OAUTH_CLIENT_SECRET")
@@ -69,10 +77,15 @@ pub struct BrowserSession {
 
 /// Calcula el header `Authorization: SAPISIDHASH <ts>_<sha1>` exigido por InnerTube.
 pub fn sapisid_hash(sapisid: &str) -> String {
+    sapisid_hash_for_origin(sapisid, "https://music.youtube.com")
+}
+
+/// Calcula `SAPISIDHASH` para un `origin` específico (`https://music.youtube.com` o `https://www.youtube.com`).
+pub fn sapisid_hash_for_origin(sapisid: &str, origin: &str) -> String {
     use sha1::Digest as _;
     let ts = now_epoch_secs();
     let mut hasher = sha1::Sha1::new();
-    hasher.update(format!("{ts} {sapisid} https://music.youtube.com").as_bytes());
+    hasher.update(format!("{ts} {sapisid} {origin}").as_bytes());
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for b in digest {
@@ -85,10 +98,12 @@ pub fn open_ytmusic_in_browser() -> Result<(), AuthError> {
     open::that("https://music.youtube.com").map_err(|_| AuthError::BrowserLaunchFailed)
 }
 
+type CookieLoader = fn(Option<Vec<String>>) -> Option<Vec<rookie::enums::Cookie>>;
+
 /// Escanea navegadores instalados en busca de una sesión activa de YouTube Music.
 pub fn scan_ytm_browser_session() -> Option<BrowserSession> {
     let domains = vec!["music.youtube.com".to_string(), "youtube.com".to_string()];
-    let loaders: [fn(Option<Vec<String>>) -> Option<Vec<rookie::enums::Cookie>>; 7] = [
+    let loaders: [CookieLoader; 7] = [
         |d| rookie::firefox(d).ok(),
         |d| rookie::chromium(d).ok(),
         |d| rookie::chrome(d).ok(),
