@@ -499,15 +499,20 @@ fn parse_track_from_responsive_row(row: &Value) -> Option<Track> {
 pub fn parse_playlist_page(id: &str, root: &Value) -> PlaylistPage {
     let header = root
         .pointer("/header/musicDetailHeaderRenderer")
-        .or_else(|| root.pointer("/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer"));
+        .or_else(|| root.pointer("/header/musicEditablePlaylistDetailHeaderRenderer/header/musicDetailHeaderRenderer"))
+        .or_else(|| root.pointer("/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer"))
+        .or_else(|| root.pointer("/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicEditablePlaylistDetailHeaderRenderer/header/musicResponsiveHeaderRenderer"));
     let title = header
         .and_then(|h| text_runs(h.get("title")))
         .unwrap_or_else(|| "Playlist".into());
     let subtitle = header
-        .and_then(|h| text_runs(h.get("subtitle")))
+        .and_then(|h| text_runs(h.get("subtitle")).or_else(|| text_runs(h.get("secondSubtitle"))))
         .unwrap_or_default();
     let thumbnail = header
-        .and_then(|h| last_thumb(h.pointer("/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails")))
+        .and_then(|h| {
+            last_thumb(h.pointer("/thumbnail/croppedSquareThumbnailRenderer/thumbnail/thumbnails"))
+                .or_else(|| last_thumb(h.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")))
+        })
         .unwrap_or_default();
     let tracks = parse_track_list(root);
     PlaylistPage {

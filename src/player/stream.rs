@@ -16,6 +16,7 @@ pub const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InnerTubePlayerClient {
+    Tv,
     Ios,
     AndroidVr,
     Android,
@@ -32,6 +33,7 @@ impl InnerTubePlayerClient {
 
     fn client_name(self) -> &'static str {
         match self {
+            Self::Tv => "TVHTML5",
             Self::Ios => "IOS",
             Self::AndroidVr => "ANDROID_VR",
             Self::Android => "ANDROID",
@@ -41,6 +43,7 @@ impl InnerTubePlayerClient {
 
     fn client_version(self) -> &'static str {
         match self {
+            Self::Tv => "7.20241127.14.00",
             Self::Ios => "20.10.4",
             Self::AndroidVr => "1.60.19",
             Self::Android => "21.26.364",
@@ -50,6 +53,7 @@ impl InnerTubePlayerClient {
 
     fn client_id_header(self) -> &'static str {
         match self {
+            Self::Tv => "7",
             Self::Ios => "5",
             Self::AndroidVr => "28",
             Self::Android => "3",
@@ -59,10 +63,12 @@ impl InnerTubePlayerClient {
 
     fn user_agent(self) -> &'static str {
         match self {
+            Self::Tv | Self::TvEmbedded => {
+                "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+            }
             Self::Ios => "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
             Self::AndroidVr => "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
             Self::Android => "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip",
-            Self::TvEmbedded => "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
         }
     }
 
@@ -74,6 +80,7 @@ impl InnerTubePlayerClient {
             "gl": "US"
         });
         match self {
+            Self::Tv => {}
             Self::Ios => {
                 client["deviceMake"] = json!("Apple");
                 client["deviceModel"] = json!("iPhone16,2");
@@ -247,16 +254,22 @@ pub async fn resolve_and_cache(
         reason: "sin respuesta".into(),
     };
 
-    // Con sesión autenticada, AndroidVr y Android evitan el límite PO-token de iOS.
-    let order = if creds.is_some() {
-        [
+    // Con cookies de navegador, TVHTML5 devuelve streams directos autenticados.
+    // Con Bearer OAuth, AndroidVr y Android evitan el límite PO-token de iOS.
+    let order: Vec<InnerTubePlayerClient> = match creds {
+        Some(AuthCreds::Browser { .. }) => vec![
+            InnerTubePlayerClient::Tv,
+            InnerTubePlayerClient::Ios,
+            InnerTubePlayerClient::AndroidVr,
+            InnerTubePlayerClient::Android,
+        ],
+        Some(AuthCreds::Bearer(_)) => vec![
             InnerTubePlayerClient::AndroidVr,
             InnerTubePlayerClient::Android,
             InnerTubePlayerClient::Ios,
             InnerTubePlayerClient::TvEmbedded,
-        ]
-    } else {
-        InnerTubePlayerClient::CASCADE
+        ],
+        None => InnerTubePlayerClient::CASCADE.to_vec(),
     };
 
     for client in order {
@@ -267,19 +280,19 @@ pub async fn resolve_and_cache(
             .header("x-youtube-client-version", client.client_version())
             .json(&client.payload(video_id));
         if let Some(c) = creds {
-            if client != InnerTubePlayerClient::TvEmbedded {
-                match c {
-                    AuthCreds::Bearer(tok) => {
-                        req = req.bearer_auth(tok);
-                    }
-                    AuthCreds::Browser { cookie, sapisid } => {
-                        req = req
-                            .header("cookie", cookie)
-                            .header("authorization", auth::sapisid_hash(sapisid))
-                            .header("x-origin", "https://music.youtube.com")
-                            .header("x-goog-authuser", "0");
-                    }
+            match c {
+                AuthCreds::Bearer(tok) if client != InnerTubePlayerClient::TvEmbedded => {
+                    req = req.bearer_auth(tok);
                 }
+                AuthCreds::Browser { cookie, sapisid } if client == InnerTubePlayerClient::Tv => {
+                    req = req
+                        .header("cookie", cookie)
+                        .header("authorization", auth::sapisid_hash(sapisid))
+                        .header("origin", "https://www.youtube.com")
+                        .header("x-origin", "https://www.youtube.com")
+                        .header("x-goog-authuser", "0");
+                }
+                _ => {}
             }
         }
         let Ok(resp) = req.send().await else {
@@ -301,7 +314,11 @@ pub async fn resolve_and_cache(
                     }
                 }
             }
-            Err(e) => last_err = e,
+            Err(e) => {
+                if !matches!(e, PlayerError::Unplayable { ref reason } if reason == "sin detalle") {
+                    last_err = e;
+                }
+            }
         }
     }
 

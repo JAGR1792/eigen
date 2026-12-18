@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use egui::{
     pos2, vec2, Align, Button, Color32, ColorImage, Frame, Key, Layout, Margin, Rect, RichText,
-    Rounding, ScrollArea, Sense, Slider, Stroke, TextureHandle, TextureOptions, Vec2,
+    Rounding, ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 
 use crate::auth::{
@@ -799,7 +799,15 @@ impl PearRustApp {
                 }
                 BgMsg::PlaylistLoaded(res) => {
                     self.loading_page = false;
-                    if let Ok(pl) = res {
+                    if let Ok(mut pl) = res {
+                        if let Some(meta) = self.library_playlists.iter().find(|p| p.id == pl.id) {
+                            if pl.title == "Playlist" || pl.title.is_empty() {
+                                pl.title = meta.title.clone();
+                            }
+                            if pl.thumbnail.is_empty() {
+                                pl.thumbnail = meta.thumbnail.clone();
+                            }
+                        }
                         self.current_playlist = Some(pl);
                     }
                 }
@@ -1452,13 +1460,30 @@ impl PearRustApp {
                                     self.show_queue = !self.show_queue;
                                 }
                                 let mut vol = if self.muted { 0.0 } else { self.volume as f32 };
-                                ui.spacing_mut().slider_width = 76.0;
-                                if ui.add(Slider::new(&mut vol, 0.0..=1.0).show_value(false)).changed()
-                                {
-                                    self.volume = vol as f64;
-                                    self.muted = vol == 0.0;
-                                    if let Some(eng) = &self.engine {
-                                        eng.set_volume(self.volume);
+                                let (vrect, vresp) =
+                                    ui.allocate_exact_size(vec2(78.0, 18.0), Sense::click_and_drag());
+                                let vp = ui.painter();
+                                let vbar = Rect::from_center_size(vrect.center(), vec2(vrect.width(), 3.5));
+                                vp.rect_filled(vbar, 2.0, Color32::from_white_alpha(60));
+                                let vfill = vbar.width() * vol.clamp(0.0, 1.0);
+                                vp.rect_filled(
+                                    Rect::from_min_size(vbar.min, vec2(vfill, 3.5)),
+                                    2.0,
+                                    Color32::WHITE,
+                                );
+                                vp.circle_filled(
+                                    pos2(vbar.left() + vfill, vbar.center().y),
+                                    if vresp.hovered() || vresp.dragged() { 6.0 } else { 4.5 },
+                                    Color32::WHITE,
+                                );
+                                if vresp.clicked() || vresp.dragged() {
+                                    if let Some(pt) = vresp.interact_pointer_pos() {
+                                        vol = ((pt.x - vbar.left()) / vbar.width()).clamp(0.0, 1.0);
+                                        self.volume = vol as f64;
+                                        self.muted = vol == 0.0;
+                                        if let Some(eng) = &self.engine {
+                                            eng.set_volume(self.volume);
+                                        }
                                     }
                                 }
                                 let vicon = if self.muted {
@@ -1494,14 +1519,27 @@ impl PearRustApp {
     }
 
     fn render_central(&mut self, ctx: &egui::Context) {
-        let bg = self.ambient.map(|a| a.surface_tint()).unwrap_or(DARK.bg);
         egui::CentralPanel::default()
             .frame(
                 Frame::central_panel(&ctx.style())
-                    .fill(bg)
+                    .fill(DARK.bg)
                     .inner_margin(Margin::symmetric(24.0, 16.0)),
             )
             .show(ctx, |ui| {
+                if let Some(a) = self.ambient {
+                    let rect = ui.max_rect();
+                    let top_col = a.surface_tint();
+                    let mid_y = rect.top() + rect.height() * 0.48;
+                    let mut mesh = egui::Mesh::default();
+                    let i0 = mesh.vertices.len() as u32;
+                    mesh.colored_vertex(rect.left_top(), top_col);
+                    mesh.colored_vertex(rect.right_top(), top_col);
+                    mesh.colored_vertex(pos2(rect.right(), mid_y), DARK.bg);
+                    mesh.colored_vertex(pos2(rect.left(), mid_y), DARK.bg);
+                    mesh.add_triangle(i0, i0 + 1, i0 + 2);
+                    mesh.add_triangle(i0, i0 + 2, i0 + 3);
+                    ui.painter().add(egui::Shape::mesh(mesh));
+                }
                 if !self.playback_error.is_empty() {
                     let err_msg = self.playback_error.clone();
                     Frame::none()
@@ -1724,28 +1762,50 @@ impl PearRustApp {
         if !pl.thumbnail.is_empty() {
             self.request_cover(&pl.id, &pl.thumbnail, true, ctx.clone());
         }
-        ui.horizontal(|ui| {
-            self.draw_cover(ui, &pl.id, 130.0, false);
-            ui.add_space(16.0);
+        ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                ui.label(RichText::new(&pl.title).size(26.0).strong());
-                if !pl.subtitle.is_empty() {
-                    ui.label(RichText::new(&pl.subtitle).color(DARK.text_muted));
-                }
-                ui.add_space(10.0);
-                if ui
-                    .add(
-                        Button::new(RichText::new("Reproducir todo").color(Color32::WHITE))
-                            .fill(DARK.ytm_red),
-                    )
-                    .clicked()
-                {
-                    self.play_tracks(pl.tracks.clone(), 0, ctx.clone());
-                }
+                ui.set_width(280.0);
+                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    ui.add_space(12.0);
+                    self.draw_cover(ui, &pl.id, 220.0, false);
+                    ui.add_space(14.0);
+                    ui.label(RichText::new(&pl.title).size(24.0).strong());
+                    if !pl.subtitle.is_empty() {
+                        ui.label(RichText::new(&pl.subtitle).size(13.0).color(DARK.text_muted));
+                    }
+                    ui.label(
+                        RichText::new(format!("{} canciones", pl.tracks.len()))
+                            .size(12.5)
+                            .color(DARK.text_muted),
+                    );
+                    ui.add_space(14.0);
+                    let (prect, presp) =
+                        ui.allocate_exact_size(vec2(52.0, 52.0), Sense::click());
+                    ui.painter().circle_filled(
+                        prect.center(),
+                        25.0,
+                        if presp.hovered() {
+                            Color32::from_rgb(235, 235, 235)
+                        } else {
+                            Color32::WHITE
+                        },
+                    );
+                    icons::draw_icon(
+                        ui.painter(),
+                        Rect::from_center_size(prect.center(), vec2(20.0, 20.0)),
+                        Icon::Play,
+                        Color32::BLACK,
+                    );
+                    if presp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.play_tracks(pl.tracks.clone(), 0, ctx.clone());
+                    }
+                });
+            });
+            ui.add_space(24.0);
+            ui.vertical(|ui| {
+                self.render_track_list(ui, &pl.tracks, ctx);
             });
         });
-        ui.add_space(16.0);
-        self.render_track_list(ui, &pl.tracks, ctx);
     }
 
     fn render_artist_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
