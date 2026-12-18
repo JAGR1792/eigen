@@ -58,3 +58,26 @@ async fn live_innertube_and_stream_resolution() {
         .expect("probe");
     assert!(probe.status().is_success(), "CDN debe aceptar range inicial");
 }
+
+#[tokio::test]
+#[ignore = "requiere red y sesión de navegador: valida WEB_REMIX + descifrado QuickJS"]
+async fn live_browser_session_resolves_ciphered_stream() {
+    let sess = eigen::auth::load_browser_session()
+        .ok()
+        .flatten()
+        .or_else(eigen::auth::scan_ytm_browser_session)
+        .expect("browser session");
+    let creds = eigen::ytmusic::AuthCreds::Browser {
+        cookie: sess.cookie_header.clone(),
+        sapisid: sess.sapisid.clone(),
+    };
+    let vid = "oB3WLHy-Pvk";
+    let cache_file = eigen::player::stream::cache_dir().join(format!("{vid}.audio"));
+    let _ = tokio::fs::remove_file(&cache_file).await;
+
+    let path = eigen::player::stream::resolve_and_cache(vid, Some(&creds))
+        .await
+        .expect("resolve_and_cache debe resolver y descargar con WEB_REMIX");
+    let meta = tokio::fs::metadata(&path).await.expect("archivo en caché");
+    assert!(meta.len() > 10_000, "audio descargado debe ser > 10KB");
+}

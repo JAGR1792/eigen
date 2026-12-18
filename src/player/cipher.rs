@@ -1,8 +1,9 @@
-//! Descifrado nativo de `signatureCipher` a partir del `base.js` de YouTube,
-//! sin motor JavaScript embebido.
+//! Descifrado nativo de `signatureCipher` y parámetro `n` a partir del `base.js` de YouTube,
+//! usando QuickJS embebido (`rquickjs`) para el `base.js` moderno ofuscado, con fallback al
+//! parser estático clásico (`Reverse`/`Splice`/`Swap`).
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{mpsc, Arc, OnceLock};
 
 use tokio::sync::Mutex;
 use url::form_urlencoded;
@@ -16,14 +17,102 @@ pub enum CipherOp {
     Swap(usize),
 }
 
+enum JsCmd {
+    Sig(String, mpsc::Sender<Option<String>>),
+    N(String, mpsc::Sender<Option<String>>),
+}
+
+#[derive(Clone)]
+pub struct JsCipher {
+    tx: mpsc::Sender<JsCmd>,
+}
+
+impl std::fmt::Debug for JsCipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JsCipher(..)")
+    }
+}
+
+impl JsCipher {
+    /// Evalúa `base.js` instrumentado en un hilo dedicado de QuickJS.
+    pub fn from_base_js(js: &str) -> Option<Self> {
+        let instrumented = instrument_base_js(js)?;
+        let (ready_tx, ready_rx) = mpsc::channel::<Option<mpsc::Sender<JsCmd>>>();
+
+        std::thread::Builder::new()
+            .name("eigen-quickjs".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let Ok(rt) = rquickjs::Runtime::new() else {
+                    let _ = ready_tx.send(None);
+                    return;
+                };
+                rt.set_max_stack_size(4 * 1024 * 1024);
+                let Ok(ctx) = rquickjs::Context::full(&rt) else {
+                    let _ = ready_tx.send(None);
+                    return;
+                };
+                let ok = ctx.with(|ctx| ctx.eval::<(), _>(instrumented.as_str()).is_ok());
+                if !ok {
+                    let _ = ready_tx.send(None);
+                    return;
+                }
+                let (cmd_tx, cmd_rx) = mpsc::channel::<JsCmd>();
+                if ready_tx.send(Some(cmd_tx)).is_err() {
+                    return;
+                }
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        JsCmd::Sig(input, reply) => {
+                            let res = ctx.with(|ctx| {
+                                let f: rquickjs::Function = ctx.globals().get("__yt_sig").ok()?;
+                                f.call::<_, String>((input,)).ok()
+                            });
+                            let _ = reply.send(res);
+                        }
+                        JsCmd::N(input, reply) => {
+                            let res = ctx.with(|ctx| {
+                                let f: rquickjs::Function = ctx.globals().get("__yt_n").ok()?;
+                                f.call::<_, String>((input,)).ok()
+                            });
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            })
+            .ok()?;
+
+        let tx = ready_rx.recv().ok()??;
+        Some(Self { tx })
+    }
+
+    pub fn decipher_sig(&self, sig: &str) -> Option<String> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(JsCmd::Sig(sig.to_string(), tx)).ok()?;
+        rx.recv().ok()?
+    }
+
+    pub fn decipher_n(&self, n: &str) -> Option<String> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(JsCmd::N(n.to_string(), tx)).ok()?;
+        rx.recv().ok()?
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PlayerCipher {
     pub sts: Option<String>,
     pub ops: Vec<CipherOp>,
+    pub js: Option<Arc<JsCipher>>,
 }
 
 impl PlayerCipher {
     pub fn decipher(&self, sig: &str) -> String {
+        if let Some(ref js) = self.js {
+            if let Some(out) = js.decipher_sig(sig) {
+                return out;
+            }
+        }
         let mut chars: Vec<char> = sig.chars().collect();
         for op in &self.ops {
             match *op {
@@ -45,9 +134,42 @@ impl PlayerCipher {
         }
         chars.into_iter().collect()
     }
+
+    pub fn decipher_n(&self, n: &str) -> Option<String> {
+        self.js.as_ref()?.decipher_n(n)
+    }
 }
 
-/// Desempaqueta `s=...&sp=...&url=...` de `signatureCipher` aplicando `PlayerCipher`.
+/// Reemplaza el parámetro `n` de una URL de `googlevideo.com` usando `PlayerCipher`, si aplica.
+pub fn apply_n_param(url: &str, cipher: &PlayerCipher) -> String {
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        return url.to_string();
+    };
+    let n_orig = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "n")
+        .map(|(_, v)| v.into_owned());
+    let Some(n_orig) = n_orig else {
+        return url.to_string();
+    };
+    let Some(n_new) = cipher.decipher_n(&n_orig) else {
+        return url.to_string();
+    };
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            if k == "n" {
+                (k.into_owned(), n_new.clone())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+    parsed.query_pairs_mut().clear().extend_pairs(pairs);
+    parsed.to_string()
+}
+
+/// Desempaqueta `s=...&sp=...&url=...` de `signatureCipher` aplicando `PlayerCipher` y parámetro `n`.
 pub fn unpack_signature_cipher(raw: &str, cipher: &PlayerCipher) -> Result<String, PlayerError> {
     let mut s: Option<String> = None;
     let mut sp = "signature".to_string();
@@ -69,12 +191,13 @@ pub fn unpack_signature_cipher(raw: &str, cipher: &PlayerCipher) -> Result<Strin
     let mut parsed =
         url::Url::parse(&url).map_err(|_| PlayerError::SignatureCipherRequired)?;
     parsed.query_pairs_mut().append_pair(&sp, &deciphered);
-    Ok(parsed.to_string())
+    Ok(apply_n_param(parsed.as_ref(), cipher))
 }
 
+static CIPHER_CACHE: OnceLock<Mutex<Option<PlayerCipher>>> = OnceLock::new();
+
 pub async fn cached_player_cipher(http: &reqwest::Client) -> Option<PlayerCipher> {
-    static CACHE: OnceLock<Mutex<Option<PlayerCipher>>> = OnceLock::new();
-    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    let lock = CIPHER_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = lock.lock().await;
     if let Some(c) = guard.as_ref() {
         return Some(c.clone());
@@ -82,6 +205,13 @@ pub async fn cached_player_cipher(http: &reqwest::Client) -> Option<PlayerCipher
     let fetched = fetch_player_cipher(http).await?;
     *guard = Some(fetched.clone());
     Some(fetched)
+}
+
+pub async fn invalidate_cached_cipher() {
+    if let Some(lock) = CIPHER_CACHE.get() {
+        let mut guard = lock.lock().await;
+        *guard = None;
+    }
 }
 
 async fn fetch_player_cipher(http: &reqwest::Client) -> Option<PlayerCipher> {
@@ -101,8 +231,187 @@ async fn fetch_player_cipher(http: &reqwest::Client) -> Option<PlayerCipher> {
     );
     let js = http.get(&js_url).send().await.ok()?.text().await.ok()?;
     let sts = extract_sts(&js);
+    if let Some(js_cipher) = JsCipher::from_base_js(&js) {
+        return Some(PlayerCipher {
+            sts,
+            ops: Vec::new(),
+            js: Some(Arc::new(js_cipher)),
+        });
+    }
     let ops = parse_ops_from_base_js(&js)?;
-    Some(PlayerCipher { sts, ops })
+    Some(PlayerCipher {
+        sts,
+        ops,
+        js: None,
+    })
+}
+
+fn instrument_base_js(js: &str) -> Option<String> {
+    let sig_hook = extract_sig_hook(js)?;
+    let n_hook = extract_n_hook(js).unwrap_or_default();
+
+    let marker = "})(_yt_player);";
+    let idx = js.rfind(marker)?;
+
+    let stubs = concat!(
+        "var window=globalThis,self=globalThis,",
+        "document={createElement:function(){return{};},getElementsByTagName:function(){return[];},currentScript:null},",
+        "navigator={userAgent:\"Mozilla/5.0\"},",
+        "location={href:\"https://www.youtube.com/\",hostname:\"www.youtube.com\",protocol:\"https:\"},",
+        "XMLHttpRequest=function(){},setTimeout=function(){return 0;},clearTimeout=function(){};\n"
+    );
+
+    let mut out = String::with_capacity(stubs.len() + js.len() + sig_hook.len() + n_hook.len() + 16);
+    out.push_str(stubs);
+    let body = js[..idx].replacen("var window=this;", "var window=globalThis;", 1);
+    out.push_str(&body);
+    out.push(';');
+    out.push_str(&sig_hook);
+    out.push_str(&n_hook);
+    out.push_str(&js[idx..]);
+    Some(out)
+}
+
+/// Extrae el hook `__yt_sig` a partir de `set("alr","yes");c&&(c=EXPR1,obj[...](b,EXPR2))`.
+fn extract_sig_hook(js: &str) -> Option<String> {
+    for pat in [".set(\"alr\",\"yes\");", ".set('alr','yes');"] {
+        let mut search_from = 0usize;
+        while let Some(rel) = js[search_from..].find(pat) {
+            let alr_pos = search_from + rel;
+            search_from = alr_pos + pat.len();
+
+            let after = &js[alr_pos + pat.len()..];
+            let win = &after[..after.len().min(320)];
+            let Some(and_pos) = win.find("&&(") else {
+                continue;
+            };
+            let var_start = win[..and_pos]
+                .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let var_name = win[var_start..and_pos].trim();
+            if var_name.is_empty() {
+                continue;
+            }
+
+            let assign_prefix = format!("{var_name}=");
+            let rest = &win[and_pos + 3..];
+            let Some(expr1_start) = rest.find(&assign_prefix).map(|i| i + assign_prefix.len()) else {
+                continue;
+            };
+            let Some((expr1, after_expr1)) = split_top_level(&rest[expr1_start..], ',') else {
+                continue;
+            };
+
+            let Some(lparen) = after_expr1.find('(') else {
+                continue;
+            };
+            let args_part = &after_expr1[lparen + 1..];
+            let Some((_, after_param)) = split_top_level(args_part, ',') else {
+                continue;
+            };
+            let Some((expr2, _)) = split_top_level(after_param, ')') else {
+                continue;
+            };
+
+            return Some(format!(
+                "globalThis.__yt_sig=function({var_name}){{{var_name}={expr1};var _r={expr2};try{{return decodeURIComponent(_r);}}catch(e){{return _r;}}}};"
+            ));
+        }
+    }
+    None
+}
+
+/// Extrae el hook `__yt_n` a partir de la función `FN=function(a,b,c,d){var e=b^a;if(COND)a:{var f=c[ARR[e^K]](...);...try{...}catch(...){...break a}...}`.
+fn extract_n_hook(js: &str) -> Option<String> {
+    let mut search_from = 0usize;
+    while let Some(rel) = js[search_from..].find("=function(a,b,c") {
+        let abs = search_from + rel;
+        search_from = abs + 15;
+
+        let fn_start = js[..abs]
+            .rfind(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '$')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let fn_name = &js[fn_start..abs];
+        if fn_name.is_empty() {
+            continue;
+        }
+
+        let body_slice = &js[abs..js.len().min(abs + 1800)];
+        if !body_slice.contains("break a}") || !body_slice.contains("try{") {
+            continue;
+        }
+        let Some(var_xor_pos) = body_slice.find("=b^a;") else {
+            continue;
+        };
+        let e_var = body_slice[..var_xor_pos]
+            .rsplit(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '$')
+            .next()
+            .unwrap_or("e");
+        let after_xor = &body_slice[var_xor_pos + 5..];
+        if !after_xor.starts_with("if(") {
+            continue;
+        }
+        let Some((cond, after_cond)) = split_top_level(&after_xor[3..], ')') else {
+            continue;
+        };
+        let split_pat = format!("{e_var}^");
+        let Some(arr_open) = after_cond.find('[') else {
+            continue;
+        };
+        let Some(k_pos) = after_cond[arr_open + 1..].find(&split_pat) else {
+            continue;
+        };
+        let arr_name = after_cond[arr_open + 1..arr_open + 1 + k_pos]
+            .trim_end_matches('[')
+            .trim();
+        let k_digits: String = after_cond[arr_open + 1 + k_pos + split_pat.len()..]
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect();
+        if arr_name.is_empty() || k_digits.is_empty() {
+            continue;
+        }
+
+        return Some(format!(
+            "globalThis.__yt_n=function(_n){{var _si={arr_name}.indexOf(\"split\");if(_si<0)return _n;var _et={k_digits}^_si;for(var a=0;a<64;a++){{if({cond}){{var _r={fn_name}(a,_et^a,_n);if(typeof _r===\"string\")return _r;}}}}return _n;}};"
+        ));
+    }
+    None
+}
+
+fn split_top_level(s: &str, delim: char) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    let mut in_str: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if let Some(q) = in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_str = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_str = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                if depth == 0 && ch == delim {
+                    return Some((&s[..idx], &s[idx + ch.len_utf8()..]));
+                }
+                depth -= 1;
+            }
+            _ if ch == delim && depth == 0 => {
+                return Some((&s[..idx], &s[idx + ch.len_utf8()..]));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn extract_sts(js: &str) -> Option<String> {
@@ -244,6 +553,7 @@ mod tests {
         let cipher = PlayerCipher {
             sts: Some("19999".into()),
             ops,
+            js: None,
         };
         assert_eq!(cipher.decipher("abcdef"), "edabc");
     }
@@ -253,6 +563,7 @@ mod tests {
         let cipher = PlayerCipher {
             sts: None,
             ops: vec![CipherOp::Reverse],
+            js: None,
         };
         let url = unpack_signature_cipher(
             "s=12345&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fitag%3D140",
@@ -261,5 +572,51 @@ mod tests {
         .unwrap();
         assert!(url.contains("itag=140"));
         assert!(url.contains("sig=54321"));
+    }
+
+    #[test]
+    fn extracts_sig_and_n_hooks_from_synthetic_js() {
+        let sig_js = r#"x.set("alr","yes");c&&(c=decodeURIComponent(c),ab[cd](b,xyz(c)));"#;
+        let sig_hook = extract_sig_hook(sig_js).expect("sig hook");
+        assert!(sig_hook.contains("globalThis.__yt_sig=function(c)"));
+        assert!(sig_hook.contains("xyz(c)"));
+
+        let n_js = r#"abc=function(a,b,c){var e=b^a;if(a<10)a:{var f=c[tbl[e^42]](0);try{return f}catch(z){break a}}return c};"#;
+        let n_hook = extract_n_hook(n_js).expect("n hook");
+        assert!(n_hook.contains("globalThis.__yt_n=function(_n)"));
+        assert!(n_hook.contains("tbl.indexOf(\"split\")"));
+        assert!(n_hook.contains("42^_si"));
+    }
+
+    #[test]
+    fn apply_n_param_preserves_url_when_no_js_cipher() {
+        let cipher = PlayerCipher {
+            sts: None,
+            ops: vec![CipherOp::Reverse],
+            js: None,
+        };
+        let url = "https://rr1.googlevideo.com/videoplayback?itag=140&n=abc123";
+        assert_eq!(apply_n_param(url, &cipher), url);
+    }
+
+    #[test]
+    fn js_cipher_parses_real_base_js_if_present() {
+        let Ok(js) = std::fs::read_to_string("/tmp/base.js") else {
+            return;
+        };
+        let jc = JsCipher::from_base_js(&js).expect("JsCipher::from_base_js");
+        let sig_out = jc
+            .decipher_sig("==gttgX=X7TQ008F94M--ybrq6g1rWMXsuh0Hu2JixAxkaa0DQICgzQ1UEPyLyzBmybrBAJbbzhJyZxKMIapTt4Orjs7sAEgIQRwYJ2s0EA")
+            .expect("decipher_sig");
+        assert_eq!(
+            sig_out,
+            "AE0s2JYwRQIgEAs7sjrO4tTpaIMKxZyJhzbbJABrbymBzyLyPEU1QzgCIQD0aakxAxiJ2uH0husXMWr1g6qrby--M49F800QT7XtXg=="
+        );
+        let n_out = jc.decipher_n("CjvmxPnUKKMMBz2Y").expect("decipher_n");
+        assert_eq!(n_out, "KMFaLqBPe3_YWw");
+        assert_eq!(
+            sig_out,
+            "AE0s2JYwRQIgEAs7sjrO4tTpaIMKxZyJhzbbJABrbymBzyLyPEU1QzgCIQD0aakxAxiJ2uH0husXMWr1g6qrby--M49F800QT7XtXg=="
+        );
     }
 }

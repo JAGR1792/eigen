@@ -3,7 +3,9 @@
 //! soporte de `adaptiveFormats` de solo audio, diagnóstico explícito de `signatureCipher`
 //! y caché LRU multiplataforma en disco.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -13,11 +15,111 @@ use crate::error::PlayerError;
 use crate::player::cipher;
 use crate::ytmusic::AuthCreds;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptionTrack {
+    pub base_url: String,
+    pub language_code: String,
+    pub name: String,
+}
+
+static CAPTION_CACHE: OnceLock<StdMutex<HashMap<String, Vec<CaptionTrack>>>> = OnceLock::new();
+
+pub fn cached_caption_tracks(video_id: &str) -> Vec<CaptionTrack> {
+    CAPTION_CACHE
+        .get_or_init(|| StdMutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|m| m.get(video_id).cloned())
+        .unwrap_or_default()
+}
+
+fn store_caption_tracks(video_id: &str, tracks: Vec<CaptionTrack>) {
+    if tracks.is_empty() {
+        return;
+    }
+    if let Ok(mut m) = CAPTION_CACHE
+        .get_or_init(|| StdMutex::new(HashMap::new()))
+        .lock()
+    {
+        m.insert(video_id.to_string(), tracks);
+    }
+}
+
+pub fn extract_caption_tracks(payload: &Value) -> Vec<CaptionTrack> {
+    let Some(arr) = payload
+        .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|t| {
+            let base_url = t.get("baseUrl").and_then(Value::as_str)?.to_string();
+            let language_code = t
+                .get("languageCode")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let name = t
+                .pointer("/name/simpleText")
+                .and_then(Value::as_str)
+                .or_else(|| t.pointer("/name/runs/0/text").and_then(Value::as_str))
+                .unwrap_or(&language_code)
+                .to_string();
+            Some(CaptionTrack {
+                base_url,
+                language_code,
+                name,
+            })
+        })
+        .collect()
+}
+
+fn shared_http_clients(proxy: &str) -> Result<(reqwest::Client, reqwest::Client), PlayerError> {
+    let proxy = proxy.trim();
+    if proxy.is_empty() {
+        static CLIENTS: OnceLock<Result<(reqwest::Client, reqwest::Client), String>> =
+            OnceLock::new();
+        let res = CLIENTS.get_or_init(|| {
+            let h1 = reqwest::Client::builder()
+                .http1_only()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .map_err(|e| e.to_string())?;
+            let dl = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(20))
+                .build()
+                .map_err(|e| e.to_string())?;
+            Ok((h1, dl))
+        });
+        return res
+            .clone()
+            .map_err(PlayerError::Download);
+    }
+
+    let p = reqwest::Proxy::all(proxy).map_err(|e| PlayerError::Download(format!("Proxy inválido: {e}")))?;
+    let h1 = reqwest::Client::builder()
+        .http1_only()
+        .proxy(p.clone())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| PlayerError::Download(e.to_string()))?;
+    let dl = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .proxy(p)
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| PlayerError::Download(e.to_string()))?;
+    Ok((h1, dl))
+}
+
 pub const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InnerTubePlayerClient {
     WebRemix,
+    Web,
     Tv,
     Ios,
     AndroidVr,
@@ -43,6 +145,7 @@ impl InnerTubePlayerClient {
     fn client_name(self) -> &'static str {
         match self {
             Self::WebRemix => "WEB_REMIX",
+            Self::Web => "WEB",
             Self::Tv => "TVHTML5",
             Self::Ios => "IOS",
             Self::AndroidVr => "ANDROID_VR",
@@ -54,6 +157,7 @@ impl InnerTubePlayerClient {
     fn client_version(self) -> &'static str {
         match self {
             Self::WebRemix => "1.20241127.01.00",
+            Self::Web => "2.20241127.01.00",
             Self::Tv => "7.20241127.14.00",
             Self::Ios => "20.10.4",
             Self::AndroidVr => "1.60.19",
@@ -65,6 +169,7 @@ impl InnerTubePlayerClient {
     fn client_id_header(self) -> &'static str {
         match self {
             Self::WebRemix => "67",
+            Self::Web => "1",
             Self::Tv => "7",
             Self::Ios => "5",
             Self::AndroidVr => "28",
@@ -75,7 +180,7 @@ impl InnerTubePlayerClient {
 
     fn user_agent(self) -> &'static str {
         match self {
-            Self::WebRemix => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            Self::WebRemix | Self::Web => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             Self::Tv | Self::TvEmbedded => {
                 "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
             }
@@ -93,7 +198,7 @@ impl InnerTubePlayerClient {
             "gl": "US"
         });
         match self {
-            Self::WebRemix | Self::Tv => {}
+            Self::WebRemix | Self::Web | Self::Tv => {}
             Self::Ios => {
                 client["deviceMake"] = json!("Apple");
                 client["deviceModel"] = json!("iPhone16,2");
@@ -159,6 +264,14 @@ pub fn candidate_streams(
     payload: &Value,
     client: InnerTubePlayerClient,
 ) -> Result<Vec<ResolvedStream>, PlayerError> {
+    candidate_streams_with_itags(payload, client, &[140, 251, 139, 250, 249])
+}
+
+pub fn candidate_streams_with_itags(
+    payload: &Value,
+    client: InnerTubePlayerClient,
+    preferred_itags: &[u64],
+) -> Result<Vec<ResolvedStream>, PlayerError> {
     let status = payload
         .pointer("/playabilityStatus/status")
         .and_then(Value::as_str)
@@ -185,9 +298,8 @@ pub fn candidate_streams(
 
     let mut out = Vec::new();
 
-    // 1. Solo audio directo en adaptiveFormats (AAC m4a itag 140/139 o Opus webm itag 251)
-    let preferred_itags = [140u64, 251, 139, 250, 249];
-    for target in preferred_itags {
+    // 1. Solo audio directo en adaptiveFormats según preferencia de calidad
+    for &target in preferred_itags {
         if let Some(f) = adaptive.iter().find(|f| {
             f.get("itag").and_then(Value::as_u64) == Some(target)
                 && f.get("url").and_then(Value::as_str).is_some()
@@ -233,6 +345,8 @@ fn decipher_candidates(
     payload: &Value,
     client: InnerTubePlayerClient,
     player_cipher: &cipher::PlayerCipher,
+    preferred_itags: &[u64],
+    video_mode: bool,
 ) -> Result<Vec<ResolvedStream>, PlayerError> {
     let adaptive = payload
         .pointer("/streamingData/adaptiveFormats")
@@ -246,28 +360,30 @@ fn decipher_candidates(
         .unwrap_or(&[]);
 
     let mut out = Vec::new();
-    for target in [140u64, 251, 139, 250, 249] {
-        if let Some(f) = adaptive
-            .iter()
-            .find(|f| f.get("itag").and_then(Value::as_u64) == Some(target))
-        {
-            if let Some(raw_cipher) = f
-                .get("signatureCipher")
-                .or_else(|| f.get("cipher"))
-                .and_then(Value::as_str)
+    if !video_mode {
+        for &target in preferred_itags {
+            if let Some(f) = adaptive
+                .iter()
+                .find(|f| f.get("itag").and_then(Value::as_u64) == Some(target))
             {
-                if let Ok(url) = cipher::unpack_signature_cipher(raw_cipher, player_cipher) {
-                    out.push(ResolvedStream {
-                        url,
-                        user_agent: client.user_agent().to_string(),
-                        mime_type: f
-                            .get("mimeType")
-                            .and_then(Value::as_str)
-                            .unwrap_or("audio/mp4")
-                            .to_string(),
-                        itag: target,
-                        client,
-                    });
+                if let Some(raw_cipher) = f
+                    .get("signatureCipher")
+                    .or_else(|| f.get("cipher"))
+                    .and_then(Value::as_str)
+                {
+                    if let Ok(url) = cipher::unpack_signature_cipher(raw_cipher, player_cipher) {
+                        out.push(ResolvedStream {
+                            url,
+                            user_agent: client.user_agent().to_string(),
+                            mime_type: f
+                                .get("mimeType")
+                                .and_then(Value::as_str)
+                                .unwrap_or("audio/mp4")
+                                .to_string(),
+                            itag: target,
+                            client,
+                        });
+                    }
                 }
             }
         }
@@ -293,11 +409,74 @@ fn decipher_candidates(
             }
         }
     }
+    if video_mode {
+        out.sort_by_key(|s| match s.itag {
+            22 => 0,
+            18 => 1,
+            _ => 2,
+        });
+    }
     if out.is_empty() {
         Err(PlayerError::SignatureCipherRequired)
     } else {
         Ok(out)
     }
+}
+
+fn candidate_video_streams(
+    payload: &Value,
+    client: InnerTubePlayerClient,
+) -> Result<Vec<ResolvedStream>, PlayerError> {
+    let status = payload
+        .pointer("/playabilityStatus/status")
+        .and_then(Value::as_str)
+        .unwrap_or("ERROR");
+    if status != "OK" {
+        let reason = payload
+            .pointer("/playabilityStatus/reason")
+            .and_then(Value::as_str)
+            .unwrap_or("sin detalle")
+            .to_string();
+        return Err(PlayerError::Unplayable { reason });
+    }
+    let muxed = payload
+        .pointer("/streamingData/formats")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut out = Vec::new();
+    for target in [22u64, 18] {
+        if let Some(f) = muxed
+            .iter()
+            .find(|f| f.get("itag").and_then(Value::as_u64) == Some(target) && f.get("url").is_some())
+        {
+            out.push(build_resolved(f, client));
+        }
+    }
+    for f in muxed {
+        let is_video = f
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .is_none_or(|m| m.starts_with("video/"));
+        if is_video && f.get("url").and_then(Value::as_str).is_some() {
+            let r = build_resolved(f, client);
+            if !out.iter().any(|x| x.itag == r.itag) {
+                out.push(r);
+            }
+        }
+    }
+    if !out.is_empty() {
+        return Ok(out);
+    }
+    if muxed
+        .iter()
+        .any(|f| f.get("signatureCipher").is_some() || f.get("cipher").is_some())
+    {
+        return Err(PlayerError::SignatureCipherRequired);
+    }
+    Err(PlayerError::Unplayable {
+        reason: "no hay formato de vídeo muxed disponible".into(),
+    })
 }
 
 fn build_resolved(f: &Value, client: InnerTubePlayerClient) -> ResolvedStream {
@@ -318,119 +497,214 @@ pub async fn resolve_and_cache(
     video_id: &str,
     creds: Option<&AuthCreds>,
 ) -> Result<PathBuf, PlayerError> {
+    resolve_and_cache_with_options(video_id, creds, &[140, 251, 139, 250, 249], MAX_CACHE_BYTES)
+        .await
+}
+
+pub async fn resolve_and_cache_with_options(
+    video_id: &str,
+    creds: Option<&AuthCreds>,
+    preferred_itags: &[u64],
+    max_cache_bytes: u64,
+) -> Result<PathBuf, PlayerError> {
+    resolve_and_cache_full(video_id, creds, preferred_itags, max_cache_bytes, false, "").await
+}
+
+pub async fn resolve_and_cache_full(
+    video_id: &str,
+    creds: Option<&AuthCreds>,
+    preferred_itags: &[u64],
+    max_cache_bytes: u64,
+    video_mode: bool,
+    proxy: &str,
+) -> Result<PathBuf, PlayerError> {
     if !valid_video_id(video_id) {
         return Err(PlayerError::InvalidVideoId);
     }
 
-    let cache_file = cache_dir().join(format!("{video_id}.audio"));
+    let ext = if video_mode { "video" } else { "audio" };
+    let cache_file = cache_dir().join(format!("{video_id}.{ext}"));
     if let Ok(meta) = tokio::fs::metadata(&cache_file).await {
         if meta.len() > 10_000 {
             return Ok(cache_file);
         }
     }
 
-    let http = reqwest::Client::builder()
-        .http1_only()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| PlayerError::Download(e.to_string()))?;
-
-    let dl_http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| PlayerError::Download(e.to_string()))?;
-
+    let (http, dl_http) = shared_http_clients(proxy)?;
     let mut last_err = PlayerError::Unplayable {
         reason: "sin respuesta".into(),
     };
 
-    // Con cookies de navegador, WebRemix y TVHTML5 autentican con SAPISIDHASH.
-    // Con Bearer OAuth, AndroidVr y Android evitan el límite PO-token de iOS.
-    let order: Vec<InnerTubePlayerClient> = match creds {
-        Some(AuthCreds::Browser { .. }) => vec![
-            InnerTubePlayerClient::WebRemix,
-            InnerTubePlayerClient::Tv,
-            InnerTubePlayerClient::Ios,
-            InnerTubePlayerClient::AndroidVr,
-        ],
-        Some(AuthCreds::Bearer(_)) => vec![
-            InnerTubePlayerClient::AndroidVr,
-            InnerTubePlayerClient::Android,
-            InnerTubePlayerClient::Ios,
-            InnerTubePlayerClient::TvEmbedded,
-        ],
-        None => InnerTubePlayerClient::CASCADE.to_vec(),
-    };
-
-    let player_cipher = cipher::cached_player_cipher(&http).await;
-    let sts = player_cipher.as_ref().and_then(|c| c.sts.as_deref());
-
-    for client in order {
-        let mut req = http
-            .post(client.endpoint_url())
-            .header("user-agent", client.user_agent())
-            .header("x-youtube-client-name", client.client_id_header())
-            .header("x-youtube-client-version", client.client_version())
-            .json(&client.payload(video_id, sts));
-        if let Some(c) = creds {
-            match c {
-                AuthCreds::Bearer(tok) if client != InnerTubePlayerClient::TvEmbedded => {
-                    req = req.bearer_auth(tok);
-                }
-                AuthCreds::Browser { cookie, sapisid }
-                    if matches!(client, InnerTubePlayerClient::WebRemix | InnerTubePlayerClient::Tv) =>
-                {
-                    let origin = if client == InnerTubePlayerClient::WebRemix {
-                        "https://music.youtube.com"
-                    } else {
-                        "https://www.youtube.com"
-                    };
-                    req = req
-                        .header("cookie", cookie)
-                        .header("authorization", auth::sapisid_hash(sapisid))
-                        .header("origin", origin)
-                        .header("x-origin", origin)
-                        .header("x-goog-authuser", "0");
-                }
-                _ => {}
-            }
-        }
-        let Ok(resp) = req.send().await else {
-            continue;
-        };
-        let Ok(payload) = resp.json::<Value>().await else {
-            continue;
-        };
-        let resolved_list = match candidate_streams(&payload, client) {
-            Ok(list) => Ok(list),
-            Err(PlayerError::SignatureCipherRequired) => {
-                if let Some(ref c) = player_cipher {
-                    decipher_candidates(&payload, client, c)
+    for attempt in 0..2 {
+        let mut saw_403_410 = false;
+        let order: Vec<InnerTubePlayerClient> = match creds {
+            Some(AuthCreds::Browser { .. }) => {
+                if video_mode {
+                    vec![
+                        InnerTubePlayerClient::WebRemix,
+                        InnerTubePlayerClient::Web,
+                        InnerTubePlayerClient::Tv,
+                        InnerTubePlayerClient::Ios,
+                        InnerTubePlayerClient::AndroidVr,
+                    ]
                 } else {
-                    Err(PlayerError::SignatureCipherRequired)
+                    vec![
+                        InnerTubePlayerClient::WebRemix,
+                        InnerTubePlayerClient::Tv,
+                        InnerTubePlayerClient::Ios,
+                        InnerTubePlayerClient::AndroidVr,
+                    ]
                 }
             }
-            Err(e) => Err(e),
+            Some(AuthCreds::Bearer(_)) => vec![
+                InnerTubePlayerClient::AndroidVr,
+                InnerTubePlayerClient::Android,
+                InnerTubePlayerClient::Ios,
+                InnerTubePlayerClient::TvEmbedded,
+            ],
+            None => {
+                if video_mode {
+                    vec![
+                        InnerTubePlayerClient::Web,
+                        InnerTubePlayerClient::Ios,
+                        InnerTubePlayerClient::AndroidVr,
+                        InnerTubePlayerClient::Android,
+                    ]
+                } else {
+                    InnerTubePlayerClient::CASCADE.to_vec()
+                }
+            }
         };
-        match resolved_list {
-            Ok(streams) => {
-                if let Some(stream) = streams.into_iter().next() {
-                    match download_to_cache(&dl_http, &stream, &cache_file).await {
-                        Ok(()) => {
-                            prune_lru_cache(&cache_dir(), MAX_CACHE_BYTES, Some(&cache_file));
-                            return Ok(cache_file);
+
+        let player_cipher = cipher::cached_player_cipher(&http).await;
+        let sts = player_cipher.as_ref().and_then(|c| c.sts.as_deref());
+
+        for client in order {
+            let mut req = http
+                .post(client.endpoint_url())
+                .header("user-agent", client.user_agent())
+                .header("x-youtube-client-name", client.client_id_header())
+                .header("x-youtube-client-version", client.client_version())
+                .json(&client.payload(video_id, sts));
+            if let Some(c) = creds {
+                match c {
+                    AuthCreds::Bearer(tok) if client != InnerTubePlayerClient::TvEmbedded => {
+                        req = req.bearer_auth(tok);
+                    }
+                    AuthCreds::Browser { cookie, sapisid }
+                        if matches!(
+                            client,
+                            InnerTubePlayerClient::WebRemix
+                                | InnerTubePlayerClient::Web
+                                | InnerTubePlayerClient::Tv
+                        ) =>
+                    {
+                        let origin = if client == InnerTubePlayerClient::WebRemix {
+                            "https://music.youtube.com"
+                        } else {
+                            "https://www.youtube.com"
+                        };
+                        req = req
+                            .header("cookie", cookie)
+                            .header(
+                                "authorization",
+                                auth::sapisid_hash_for_origin(sapisid, origin),
+                            )
+                            .header("origin", origin)
+                            .header("x-origin", origin)
+                            .header("x-goog-authuser", "0");
+                    }
+                    _ => {}
+                }
+            }
+            let Ok(resp) = req.send().await else {
+                continue;
+            };
+            let Ok(payload) = resp.json::<Value>().await else {
+                continue;
+            };
+
+            let caps = extract_caption_tracks(&payload);
+            if !caps.is_empty() {
+                store_caption_tracks(video_id, caps);
+            }
+
+            let raw_res = if video_mode {
+                candidate_video_streams(&payload, client)
+            } else {
+                candidate_streams_with_itags(&payload, client, preferred_itags)
+            };
+
+            let resolved_list = match raw_res {
+                Ok(mut list) => {
+                    if let Some(ref c) = player_cipher {
+                        for s in &mut list {
+                            s.url = cipher::apply_n_param(&s.url, c);
                         }
-                        Err(e) => last_err = e,
+                    }
+                    Ok(list)
+                }
+                Err(PlayerError::SignatureCipherRequired) => {
+                    if let Some(ref c) = player_cipher {
+                        decipher_candidates(&payload, client, c, preferred_itags, video_mode)
+                    } else {
+                        Err(PlayerError::SignatureCipherRequired)
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            match resolved_list {
+                Ok(streams) => {
+                    if let Some(stream) = streams.into_iter().next() {
+                        match download_to_cache(&dl_http, &stream, &cache_file).await {
+                            Ok(()) => {
+                                prune_lru_cache(&cache_dir(), max_cache_bytes, Some(&cache_file));
+                                return Ok(cache_file);
+                            }
+                            Err(e) => {
+                                if let PlayerError::Download(ref m) = e {
+                                    if m.contains("403") || m.contains("410") {
+                                        saw_403_410 = true;
+                                    }
+                                }
+                                last_err = e;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let is_empty_detail = matches!(
+                        e,
+                        PlayerError::Unplayable { ref reason } if reason == "sin detalle"
+                    );
+                    let is_unauth_bot_check = creds.is_some()
+                        && !matches!(
+                            client,
+                            InnerTubePlayerClient::WebRemix
+                                | InnerTubePlayerClient::Web
+                                | InnerTubePlayerClient::Tv
+                        )
+                        && matches!(
+                            e,
+                            PlayerError::Unplayable { ref reason }
+                                if reason.contains("Inicia sesión") || reason.contains("Sign in")
+                        )
+                        && !matches!(
+                            last_err,
+                            PlayerError::Unplayable { ref reason } if reason == "sin respuesta"
+                        );
+                    if !is_empty_detail && !is_unauth_bot_check {
+                        last_err = e;
                     }
                 }
             }
-            Err(e) => {
-                if !matches!(e, PlayerError::Unplayable { ref reason } if reason == "sin detalle") {
-                    last_err = e;
-                }
-            }
         }
+
+        if attempt == 0 && saw_403_410 {
+            cipher::invalidate_cached_cipher().await;
+            continue;
+        }
+        break;
     }
 
     if creds.is_none() {
@@ -594,5 +868,68 @@ pub fn prune_lru_cache(dir: &Path, max_bytes: u64, keep: Option<&Path>) {
         if std::fs::remove_file(p).is_ok() {
             total = total.saturating_sub(len);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_caption_tracks_from_player_payload() {
+        let payload = json!({
+            "captions": {
+                "playerCaptionsTracklistRenderer": {
+                    "captionTracks": [
+                        {
+                            "baseUrl": "https://www.youtube.com/api/timedtext?v=abc",
+                            "languageCode": "es",
+                            "name": { "simpleText": "Español" }
+                        }
+                    ]
+                }
+            }
+        });
+        let tracks = extract_caption_tracks(&payload);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].language_code, "es");
+        assert_eq!(tracks[0].name, "Español");
+    }
+
+    #[test]
+    fn decipher_candidates_respects_preferred_itags() {
+        let payload = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "adaptiveFormats": [
+                    { "itag": 140, "mimeType": "audio/mp4", "signatureCipher": "s=123&sp=sig&url=https%3A%2F%2Fexample.com%2Fa" },
+                    { "itag": 251, "mimeType": "audio/webm", "signatureCipher": "s=456&sp=sig&url=https%3A%2F%2Fexample.com%2Fb" }
+                ]
+            }
+        });
+        let cipher = cipher::PlayerCipher {
+            sts: None,
+            ops: vec![cipher::CipherOp::Reverse],
+            js: None,
+        };
+        let list = decipher_candidates(&payload, InnerTubePlayerClient::WebRemix, &cipher, &[251, 140], false)
+            .expect("decipher");
+        assert_eq!(list[0].itag, 251);
+        assert_eq!(list[1].itag, 140);
+    }
+
+    #[test]
+    fn candidate_video_streams_falls_back_to_any_muxed_video() {
+        let payload = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "formats": [
+                    { "itag": 37, "mimeType": "video/mp4; codecs=\"avc1\"", "url": "https://example.com/v37" }
+                ]
+            }
+        });
+        let list = candidate_video_streams(&payload, InnerTubePlayerClient::Web).expect("video");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].itag, 37);
     }
 }
