@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Eigen
+GenericName=YouTube Music Client
+Comment=Cliente nativo de YouTube Music en Rust (port de Pear Desktop)
+Exec=eigen
+Icon=eigen
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=eigen
+Keywords=music;youtube;ytm;audio;pear;

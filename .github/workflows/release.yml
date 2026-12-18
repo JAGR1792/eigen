@@ -1,0 +1,79 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: macos-latest
+            target: macos-arm64
+          - os: windows-latest
+            target: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libdbus-1-dev libsecret-1-dev libglib2.0-dev
+
+      - name: Install macOS deps
+        if: runner.os == 'macOS'
+        run: brew install gstreamer
+
+      - name: Install Windows GStreamer runtime and dev SDK
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = "1.24.10"
+          $rt = "gstreamer-1.0-msvc-x86_64-$ver.msi"
+          $dev = "gstreamer-1.0-devel-msvc-x86_64-$ver.msi"
+          Invoke-WebRequest -Uri "https://gstreamer.freedesktop.org/data/pkg/windows/$ver/msvc/$rt" -OutFile $rt
+          Invoke-WebRequest -Uri "https://gstreamer.freedesktop.org/data/pkg/windows/$ver/msvc/$dev" -OutFile $dev
+          Start-Process msiexec.exe -Wait -ArgumentList "/i $rt /quiet /norestart INSTALLDIR=C:\gstreamer"
+          Start-Process msiexec.exe -Wait -ArgumentList "/i $dev /quiet /norestart INSTALLDIR=C:\gstreamer"
+          "GSTREAMER_1_0_ROOT_MSVC_X86_64=C:\gstreamer\1.0\msvc_x86_64" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "C:\gstreamer\1.0\msvc_x86_64\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Package Linux (tarball + .deb)
+        if: runner.os == 'Linux'
+        run: |
+          tar -czf "eigen-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C target/release eigen -C "$GITHUB_WORKSPACE/assets" eigen.desktop icon.png
+          cargo install cargo-deb --locked || true
+          cargo deb --no-build || true
+
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        run: |
+          ./scripts/package-macos.sh "${{ github.ref_name }}"
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path target/release/eigen.exe, assets/icon.ico -DestinationPath "eigen-${{ github.ref_name }}-${{ matrix.target }}.zip"
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            eigen-*.tar.gz
+            eigen-*.zip
+            target/debian/*.deb
+            target/release/*.dmg

@@ -1,0 +1,37 @@
+# Maintainer: Eigen Contributors
+pkgname=eigen
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Port nativo en Rust de Pear Desktop (YouTube Music) sin Electron"
+arch=('x86_64' 'aarch64')
+url="https://github.com/pear-devs/pear-desktop"
+license=('MIT')
+depends=('gstreamer' 'gst-plugins-base' 'gst-plugins-good' 'gst-libav' 'dbus')
+makedepends=('cargo')
+optdepends=(
+  'gnome-keyring: almacenamiento seguro de sesión'
+  'kwallet: almacenamiento seguro de sesión en KDE'
+  'libnotify: notificaciones de escritorio'
+)
+source=("$pkgname-$pkgver.tar.gz::https://github.com/OWNER/eigen/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 "target/release/eigen" "$pkgdir/usr/bin/eigen"
+  install -Dm644 "assets/eigen.desktop" "$pkgdir/usr/share/applications/eigen.desktop"
+  install -Dm644 "assets/icon.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/eigen.png"
+}
