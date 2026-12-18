@@ -16,8 +16,10 @@ use egui::{
 };
 
 use crate::auth::{
-    self, authenticate_interactive, delete_tokens, ensure_valid_tokens, fetch_userinfo,
-    revoke_token, save_tokens, AuthUiEvent, AuthUiState, OAuthConfig, TokenBundle,
+    self, authenticate_interactive, delete_browser_session, delete_tokens, ensure_valid_tokens,
+    fetch_userinfo, load_browser_session, open_ytmusic_in_browser, revoke_token,
+    save_browser_session, save_tokens, scan_ytm_browser_session, AuthUiEvent, AuthUiState,
+    BrowserSession, GoogleProfile, OAuthConfig, TokenBundle,
 };
 use crate::error::AuthError;
 use crate::platform::{self, os_media::MediaHandle, MediaCommand, MediaFeed};
@@ -25,8 +27,8 @@ use crate::player::{stream, AudioEngine};
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, AmbientColor, DARK};
 use crate::ytmusic::{
-    ArtistPage, CatalogItem, ItemKind, LikeStatus, LyricsPage, PlaylistPage, SearchFilter, Shelf,
-    Track, YtMusicClient,
+    ArtistPage, AuthCreds, CatalogItem, ItemKind, LikeStatus, LyricsPage, PlaylistPage,
+    SearchFilter, Shelf, Track, YtMusicClient,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,10 +65,12 @@ enum RepeatMode {
 enum BgMsg {
     AuthRestored {
         tokens: Option<TokenBundle>,
+        browser: Option<BrowserSession>,
         event: AuthUiEvent,
     },
     AuthFinished {
         tokens: Option<TokenBundle>,
+        browser: Option<BrowserSession>,
         event: AuthUiEvent,
     },
     HomeLoaded(Result<Vec<Shelf>, String>),
@@ -102,6 +106,7 @@ pub struct PearRustApp {
     oauth_config: Result<OAuthConfig, AuthError>,
     auth_state: AuthUiState,
     tokens: Option<TokenBundle>,
+    browser_session: Option<BrowserSession>,
     auth_cancel: Arc<AtomicBool>,
 
     route: Route,
@@ -177,6 +182,7 @@ impl PearRustApp {
             oauth_config: OAuthConfig::from_env(),
             auth_state: AuthUiState::SignedOut,
             tokens: None,
+            browser_session: None,
             auth_cancel: Arc::new(AtomicBool::new(false)),
             route: Route::Home,
             history_back: Vec::new(),
@@ -234,31 +240,68 @@ impl PearRustApp {
         self.tokens.as_ref().map(|t| t.access_token.clone())
     }
 
+    fn active_creds(&self) -> Option<AuthCreds> {
+        if let Some(t) = &self.tokens {
+            return Some(AuthCreds::Bearer(t.access_token.clone()));
+        }
+        self.browser_session.as_ref().map(|b| AuthCreds::Browser {
+            cookie: b.cookie_header.clone(),
+            sapisid: b.sapisid.clone(),
+        })
+    }
+
     fn restore_session(&mut self, ctx: egui::Context) {
-        let Ok(cfg) = self.oauth_config.clone() else {
-            return;
-        };
+        let cfg = self.oauth_config.clone();
         self.auth_state = self.auth_state.clone().transition(AuthUiEvent::StartRestore);
         let tx = self.tx.clone();
+        let ytm = self.ytm.clone();
+        let rt = Arc::clone(&self.rt);
         std::thread::spawn(move || {
-            let msg = match ensure_valid_tokens(&cfg) {
-                Ok(Some(tokens)) => match fetch_userinfo(&tokens.access_token) {
-                    Ok(profile) => BgMsg::AuthRestored {
-                        tokens: Some(tokens),
-                        event: AuthUiEvent::Succeeded(profile),
-                    },
-                    Err(e) => BgMsg::AuthRestored {
+            if let Ok(cfg) = cfg {
+                if let Ok(Some(tokens)) = ensure_valid_tokens(&cfg) {
+                    if let Ok(profile) = fetch_userinfo(&tokens.access_token) {
+                        let _ = tx.send(BgMsg::AuthRestored {
+                            tokens: Some(tokens),
+                            browser: None,
+                            event: AuthUiEvent::Succeeded(profile),
+                        });
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+            }
+
+            let msg = match load_browser_session() {
+                Ok(Some(mut sess)) => {
+                    let creds = AuthCreds::Browser {
+                        cookie: sess.cookie_header.clone(),
+                        sapisid: sess.sapisid.clone(),
+                    };
+                    let name = rt
+                        .block_on(ytm.account_name(&creds))
+                        .ok()
+                        .flatten()
+                        .or_else(|| sess.account_name.clone())
+                        .unwrap_or_else(|| "Cuenta YouTube Music".into());
+                    sess.account_name = Some(name.clone());
+                    let profile = GoogleProfile {
+                        sub: "ytm-browser".into(),
+                        email: None,
+                        email_verified: Some(true),
+                        name: Some(name.clone()),
+                        given_name: Some(name),
+                        picture: None,
+                    };
+                    BgMsg::AuthRestored {
                         tokens: None,
-                        event: AuthUiEvent::Failed(e.to_string()),
-                    },
-                },
-                Ok(None) => BgMsg::AuthRestored {
+                        browser: Some(sess),
+                        event: AuthUiEvent::Succeeded(profile),
+                    }
+                }
+                _ => BgMsg::AuthRestored {
                     tokens: None,
+                    browser: None,
                     event: AuthUiEvent::SignedOut,
-                },
-                Err(e) => BgMsg::AuthRestored {
-                    tokens: None,
-                    event: AuthUiEvent::Failed(e.to_string()),
                 },
             };
             let _ = tx.send(msg);
@@ -267,51 +310,124 @@ impl PearRustApp {
     }
 
     fn start_login(&mut self, ctx: egui::Context) {
-        let cfg = match &self.oauth_config {
-            Ok(c) => c.clone(),
-            Err(e) => {
-                self.auth_state = self
-                    .auth_state
-                    .clone()
-                    .transition(AuthUiEvent::Failed(e.to_string()));
-                return;
-            }
-        };
         self.auth_cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&self.auth_cancel);
         self.auth_state = self.auth_state.clone().transition(AuthUiEvent::StartLogin);
         let tx = self.tx.clone();
+        let cfg = self.oauth_config.clone();
+        let ytm = self.ytm.clone();
+        let rt = Arc::clone(&self.rt);
+
         std::thread::spawn(move || {
-            let msg = match authenticate_interactive(&cfg, || flag.load(Ordering::Relaxed)) {
-                Ok((tokens, profile)) => {
-                    if let Err(e) = save_tokens(&tokens) {
-                        BgMsg::AuthFinished {
-                            tokens: None,
-                            event: AuthUiEvent::Failed(e.to_string()),
-                        }
-                    } else {
-                        BgMsg::AuthFinished {
-                            tokens: Some(tokens),
-                            event: AuthUiEvent::Succeeded(profile),
+            if let Ok(cfg) = cfg {
+                let msg = match authenticate_interactive(&cfg, || flag.load(Ordering::Relaxed)) {
+                    Ok((tokens, profile)) => {
+                        if let Err(e) = save_tokens(&tokens) {
+                            BgMsg::AuthFinished {
+                                tokens: None,
+                                browser: None,
+                                event: AuthUiEvent::Failed(e.to_string()),
+                            }
+                        } else {
+                            BgMsg::AuthFinished {
+                                tokens: Some(tokens),
+                                browser: None,
+                                event: AuthUiEvent::Succeeded(profile),
+                            }
                         }
                     }
+                    Err(AuthError::Cancelled) => BgMsg::AuthFinished {
+                        tokens: None,
+                        browser: None,
+                        event: AuthUiEvent::Cancelled,
+                    },
+                    Err(e) => BgMsg::AuthFinished {
+                        tokens: None,
+                        browser: None,
+                        event: AuthUiEvent::Failed(e.to_string()),
+                    },
+                };
+                let _ = tx.send(msg);
+                ctx.request_repaint();
+                return;
+            }
+
+            // Flujo estilo Epic sin Google Cloud Console: abre YouTube Music en el navegador
+            // si no hay sesión previa y espera hasta detectar la sesión automáticamente.
+            let mut found = scan_ytm_browser_session();
+            if found.is_none() {
+                if let Err(e) = open_ytmusic_in_browser() {
+                    let _ = tx.send(BgMsg::AuthFinished {
+                        tokens: None,
+                        browser: None,
+                        event: AuthUiEvent::Failed(e.to_string()),
+                    });
+                    ctx.request_repaint();
+                    return;
                 }
-                Err(AuthError::Cancelled) => BgMsg::AuthFinished {
+                let deadline = Instant::now() + Duration::from_secs(180);
+                while Instant::now() < deadline {
+                    if flag.load(Ordering::Relaxed) {
+                        let _ = tx.send(BgMsg::AuthFinished {
+                            tokens: None,
+                            browser: None,
+                            event: AuthUiEvent::Cancelled,
+                        });
+                        ctx.request_repaint();
+                        return;
+                    }
+                    if let Some(sess) = scan_ytm_browser_session() {
+                        found = Some(sess);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
+
+            let Some(mut sess) = found else {
+                let _ = tx.send(BgMsg::AuthFinished {
                     tokens: None,
-                    event: AuthUiEvent::Cancelled,
-                },
-                Err(e) => BgMsg::AuthFinished {
-                    tokens: None,
-                    event: AuthUiEvent::Failed(e.to_string()),
-                },
+                    browser: None,
+                    event: AuthUiEvent::Failed(
+                        "No se detectó sesión activa en el navegador. Inicia sesión en music.youtube.com e intenta de nuevo.".into(),
+                    ),
+                });
+                ctx.request_repaint();
+                return;
             };
-            let _ = tx.send(msg);
+
+            let creds = AuthCreds::Browser {
+                cookie: sess.cookie_header.clone(),
+                sapisid: sess.sapisid.clone(),
+            };
+            let name = rt
+                .block_on(ytm.account_name(&creds))
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "Cuenta YouTube Music".into());
+            sess.account_name = Some(name.clone());
+            let _ = save_browser_session(&sess);
+
+            let profile = GoogleProfile {
+                sub: "ytm-browser".into(),
+                email: None,
+                email_verified: Some(true),
+                name: Some(name.clone()),
+                given_name: Some(name),
+                picture: None,
+            };
+            let _ = tx.send(BgMsg::AuthFinished {
+                tokens: None,
+                browser: Some(sess),
+                event: AuthUiEvent::Succeeded(profile),
+            });
             ctx.request_repaint();
         });
     }
 
     fn sign_out(&mut self, ctx: egui::Context) {
         self.tokens = None;
+        self.browser_session = None;
         self.library_playlists.clear();
         self.library_likes.clear();
         self.library_history.clear();
@@ -326,8 +442,10 @@ impl PearRustApp {
                 let _ = revoke_token(target);
             }
             let _ = delete_tokens();
+            let _ = delete_browser_session();
             let _ = tx.send(BgMsg::AuthRestored {
                 tokens: None,
+                browser: None,
                 event: AuthUiEvent::SignedOut,
             });
             ctx.request_repaint();
@@ -374,10 +492,10 @@ impl PearRustApp {
     fn load_home(&mut self, ctx: egui::Context) {
         self.loading_page = true;
         let ytm = self.ytm.clone();
-        let tok = self.access_token();
+        let creds = self.active_creds();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let res = ytm.home(tok.as_deref()).await.map_err(|e| e.to_string());
+            let res = ytm.home(creds.as_ref()).await.map_err(|e| e.to_string());
             let _ = tx.send(BgMsg::HomeLoaded(res));
             ctx.request_repaint();
         });
@@ -386,26 +504,26 @@ impl PearRustApp {
     fn load_explore(&mut self, ctx: egui::Context) {
         self.loading_page = true;
         let ytm = self.ytm.clone();
-        let tok = self.access_token();
+        let creds = self.active_creds();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let res = ytm.explore(tok.as_deref()).await.map_err(|e| e.to_string());
+            let res = ytm.explore(creds.as_ref()).await.map_err(|e| e.to_string());
             let _ = tx.send(BgMsg::ExploreLoaded(res));
             ctx.request_repaint();
         });
     }
 
     fn load_library(&mut self, ctx: egui::Context) {
-        let Some(tok) = self.access_token() else {
+        let Some(creds) = self.active_creds() else {
             return;
         };
         self.loading_page = true;
         let ytm = self.ytm.clone();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let playlists = ytm.library_playlists(&tok).await.map_err(|e| e.to_string());
-            let likes = ytm.liked_songs(&tok).await.map_err(|e| e.to_string());
-            let history = ytm.history(&tok).await.map_err(|e| e.to_string());
+            let playlists = ytm.library_playlists(&creds).await.map_err(|e| e.to_string());
+            let likes = ytm.liked_songs(&creds).await.map_err(|e| e.to_string());
+            let history = ytm.history(&creds).await.map_err(|e| e.to_string());
             let _ = tx.send(BgMsg::LibraryLoaded {
                 playlists,
                 likes,
@@ -423,12 +541,12 @@ impl PearRustApp {
         self.searching = true;
         self.route = Route::Search;
         let ytm = self.ytm.clone();
-        let tok = self.access_token();
+        let creds = self.active_creds();
         let filter = self.search_filter;
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let res = ytm
-                .search(&q, filter, tok.as_deref())
+                .search(&q, filter, creds.as_ref())
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(BgMsg::SearchFinished(res));
@@ -439,11 +557,11 @@ impl PearRustApp {
     fn load_playlist(&mut self, id: String, ctx: egui::Context) {
         self.loading_page = true;
         let ytm = self.ytm.clone();
-        let tok = self.access_token();
+        let creds = self.active_creds();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let res = ytm
-                .playlist(&id, tok.as_deref())
+                .playlist(&id, creds.as_ref())
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(BgMsg::PlaylistLoaded(res));
@@ -454,11 +572,11 @@ impl PearRustApp {
     fn load_artist(&mut self, id: String, ctx: egui::Context) {
         self.loading_page = true;
         let ytm = self.ytm.clone();
-        let tok = self.access_token();
+        let creds = self.active_creds();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
             let res = ytm
-                .artist(&id, tok.as_deref())
+                .artist(&id, creds.as_ref())
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(BgMsg::ArtistLoaded(res));
@@ -480,12 +598,12 @@ impl PearRustApp {
                 };
                 self.play_tracks(vec![track.clone()], 0, ctx.clone());
                 let ytm = self.ytm.clone();
-                let tok = self.access_token();
+                let creds = self.active_creds();
                 let tx = self.tx.clone();
                 let ctx_w = ctx.clone();
                 self.rt.spawn(async move {
                     let res = ytm
-                        .watch_playlist(&track.id, tok.as_deref())
+                        .watch_playlist(&track.id, creds.as_ref())
                         .await
                         .map_err(|e| e.to_string());
                     let _ = tx.send(BgMsg::WatchLoaded(res));
@@ -626,9 +744,19 @@ impl PearRustApp {
     fn poll_background(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                BgMsg::AuthRestored { tokens, event } | BgMsg::AuthFinished { tokens, event } => {
+                BgMsg::AuthRestored {
+                    tokens,
+                    browser,
+                    event,
+                }
+                | BgMsg::AuthFinished {
+                    tokens,
+                    browser,
+                    event,
+                } => {
                     let authed = matches!(event, AuthUiEvent::Succeeded(_));
                     self.tokens = tokens;
+                    self.browser_session = browser;
                     self.auth_state = self.auth_state.clone().transition(event);
                     if authed {
                         self.load_home(ctx.clone());
@@ -1100,13 +1228,13 @@ impl PearRustApp {
                         if self.current_lyrics.is_none() {
                             if let Some(t) = &self.current_track {
                                 let ytm = self.ytm.clone();
-                                let tok = self.access_token();
+                                let creds = self.active_creds();
                                 let tx = self.tx.clone();
                                 let vid = t.id.clone();
                                 let ctx_l = ctx.clone();
                                 self.rt.spawn(async move {
                                     let res = ytm
-                                        .lyrics(&vid, tok.as_deref())
+                                        .lyrics(&vid, creds.as_ref())
                                         .await
                                         .map_err(|e| e.to_string());
                                     let _ = tx.send(BgMsg::LyricsLoaded(res));
@@ -1260,7 +1388,7 @@ impl PearRustApp {
                                             .color(DARK.text_muted),
                                     );
                                 });
-                                if let Some(tok) = self.access_token() {
+                                if let Some(creds) = self.active_creds() {
                                     let liked = self.current_like == LikeStatus::Like;
                                     if ui
                                         .add(
@@ -1287,7 +1415,7 @@ impl PearRustApp {
                                         let ctx_r = ctx.clone();
                                         self.rt.spawn(async move {
                                             let res = ytm
-                                                .rate_song(&vid, next_st, &tok)
+                                                .rate_song(&vid, next_st, &creds)
                                                 .await
                                                 .map_err(|e| e.to_string());
                                             let _ = tx.send(BgMsg::RatedSong(res));
@@ -1530,7 +1658,7 @@ impl PearRustApp {
     }
 
     fn render_library_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.tokens.is_none() {
+        if self.active_creds().is_none() {
             ui.label(
                 RichText::new("Inicia sesión en «Cuenta» para cargar tus playlists, Me gusta e historial.")
                     .color(DARK.text_muted),

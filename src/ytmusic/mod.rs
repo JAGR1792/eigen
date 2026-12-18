@@ -6,7 +6,14 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::auth;
 use crate::error::ApiError;
+
+#[derive(Debug, Clone)]
+pub enum AuthCreds {
+    Bearer(String),
+    Browser { cookie: String, sapisid: String },
+}
 
 const INNERTUBE_BASE: &str = "https://music.youtube.com/youtubei/v1";
 const WEB_REMIX_VERSION: &str = "1.20241127.01.00";
@@ -118,7 +125,7 @@ impl YtMusicClient {
         &self,
         endpoint: &str,
         body: Value,
-        access_token: Option<&str>,
+        creds: Option<&AuthCreds>,
     ) -> Result<Value, ApiError> {
         let url = format!("{INNERTUBE_BASE}/{endpoint}?prettyPrint=false");
         let mut req = self
@@ -130,8 +137,19 @@ impl YtMusicClient {
             .header("x-youtube-client-version", WEB_REMIX_VERSION)
             .json(&body);
 
-        if let Some(token) = access_token {
-            req = req.bearer_auth(token);
+        if let Some(c) = creds {
+            match c {
+                AuthCreds::Bearer(token) => {
+                    req = req.bearer_auth(token);
+                }
+                AuthCreds::Browser { cookie, sapisid } => {
+                    req = req
+                        .header("cookie", cookie)
+                        .header("authorization", auth::sapisid_hash(sapisid))
+                        .header("x-origin", "https://music.youtube.com")
+                        .header("x-goog-authuser", "0");
+                }
+            }
         }
 
         let resp = req
@@ -162,81 +180,89 @@ impl YtMusicClient {
         })
     }
 
-    pub async fn home(&self, token: Option<&str>) -> Result<Vec<Shelf>, ApiError> {
+    pub async fn home(&self, creds: Option<&AuthCreds>) -> Result<Vec<Shelf>, ApiError> {
         let body = json!({ "context": self.context(), "browseId": "FEmusic_home" });
-        let val = self.post_innertube("browse", body, token).await?;
+        let val = self.post_innertube("browse", body, creds).await?;
         Ok(parse_shelves(&val))
     }
 
-    pub async fn explore(&self, token: Option<&str>) -> Result<Vec<Shelf>, ApiError> {
+    pub async fn explore(&self, creds: Option<&AuthCreds>) -> Result<Vec<Shelf>, ApiError> {
         let body = json!({ "context": self.context(), "browseId": "FEmusic_explore" });
-        let val = self.post_innertube("browse", body, token).await?;
+        let val = self.post_innertube("browse", body, creds).await?;
         Ok(parse_shelves(&val))
     }
 
-    pub async fn library_playlists(&self, token: &str) -> Result<Vec<CatalogItem>, ApiError> {
+    pub async fn library_playlists(&self, creds: &AuthCreds) -> Result<Vec<CatalogItem>, ApiError> {
         let body = json!({ "context": self.context(), "browseId": "FEmusic_liked_playlists" });
-        let val = self.post_innertube("browse", body, Some(token)).await?;
+        let val = self.post_innertube("browse", body, Some(creds)).await?;
         Ok(parse_shelves(&val)
             .into_iter()
             .flat_map(|s| s.items)
             .collect())
     }
 
-    pub async fn liked_songs(&self, token: &str) -> Result<Vec<Track>, ApiError> {
+    pub async fn liked_songs(&self, creds: &AuthCreds) -> Result<Vec<Track>, ApiError> {
         let body = json!({ "context": self.context(), "browseId": "FEmusic_liked_videos" });
-        let val = self.post_innertube("browse", body, Some(token)).await?;
+        let val = self.post_innertube("browse", body, Some(creds)).await?;
         Ok(parse_track_list(&val))
     }
 
-    pub async fn history(&self, token: &str) -> Result<Vec<Track>, ApiError> {
+    pub async fn history(&self, creds: &AuthCreds) -> Result<Vec<Track>, ApiError> {
         let body = json!({ "context": self.context(), "browseId": "FEmusic_history" });
-        let val = self.post_innertube("browse", body, Some(token)).await?;
+        let val = self.post_innertube("browse", body, Some(creds)).await?;
         Ok(parse_track_list(&val))
+    }
+
+    pub async fn account_name(&self, creds: &AuthCreds) -> Result<Option<String>, ApiError> {
+        let body = json!({ "context": self.context() });
+        let val = self.post_innertube("account/account_menu", body, Some(creds)).await?;
+        Ok(text_runs(
+            val.pointer("/actions/0/openPopupAction/popup/multiPageMenuRenderer/header/activeAccountHeaderRenderer/accountName"),
+        ))
     }
 
     pub async fn search(
         &self,
         query: &str,
         filter: SearchFilter,
-        token: Option<&str>,
+        creds: Option<&AuthCreds>,
     ) -> Result<Vec<Shelf>, ApiError> {
         let mut body = json!({ "context": self.context(), "query": query });
         if let Some(params) = filter.params() {
             body["params"] = json!(params);
         }
-        let val = self.post_innertube("search", body, token).await?;
+        let val = self.post_innertube("search", body, creds).await?;
         Ok(parse_shelves(&val))
     }
 
-    pub async fn playlist(&self, id: &str, token: Option<&str>) -> Result<PlaylistPage, ApiError> {
+    pub async fn playlist(&self, id: &str, creds: Option<&AuthCreds>) -> Result<PlaylistPage, ApiError> {
         let browse_id = if id.starts_with("VL") || id.starts_with("MPRE") {
             id.to_string()
         } else {
             format!("VL{id}")
         };
         let body = json!({ "context": self.context(), "browseId": browse_id });
-        let val = self.post_innertube("browse", body, token).await?;
+        let val = self.post_innertube("browse", body, creds).await?;
         Ok(parse_playlist_page(id, &val))
     }
 
     pub async fn watch_playlist(
         &self,
         video_id: &str,
-        token: Option<&str>,
+        creds: Option<&AuthCreds>,
     ) -> Result<Vec<Track>, ApiError> {
         let body = json!({
             "context": self.context(),
             "videoId": video_id,
             "isAudioOnly": true
         });
-        let val = self.post_innertube("next", body, token).await?;
+        let val = self.post_innertube("next", body, creds).await?;
         Ok(parse_watch_tracks(&val))
     }
 
-    pub async fn artist(&self, channel_id: &str, token: Option<&str>) -> Result<ArtistPage, ApiError> {
+    pub async fn artist(&self, channel_id: &str, creds: Option<&AuthCreds>) -> Result<ArtistPage, ApiError> {
         let body = json!({ "context": self.context(), "browseId": channel_id });
-        let val = self.post_innertube("browse", body, token).await?;
+        let val = self.post_innertube("browse", body, creds).await?;
         let name = text_runs(val.pointer("/header/musicImmersiveHeaderRenderer/title"))
             .or_else(|| text_runs(val.pointer("/header/musicVisualHeaderRenderer/title")))
             .unwrap_or_else(|| "Artista".into());
@@ -258,16 +284,16 @@ impl YtMusicClient {
     pub async fn lyrics(
         &self,
         video_id: &str,
-        token: Option<&str>,
+        creds: Option<&AuthCreds>,
     ) -> Result<Option<LyricsPage>, ApiError> {
         let next_body = json!({ "context": self.context(), "videoId": video_id });
-        let next_val = self.post_innertube("next", next_body, token).await?;
+        let next_val = self.post_innertube("next", next_body, creds).await?;
         let lyrics_id = find_lyrics_browse_id(&next_val);
         let Some(bid) = lyrics_id else {
             return Ok(None);
         };
         let browse_body = json!({ "context": self.context(), "browseId": bid });
-        let val = self.post_innertube("browse", browse_body, token).await?;
+        let val = self.post_innertube("browse", browse_body, creds).await?;
         let text = text_runs(
             val.pointer("/contents/sectionListRenderer/contents/0/musicDescriptionShelfRenderer/description"),
         );
@@ -282,7 +308,7 @@ impl YtMusicClient {
         &self,
         video_id: &str,
         status: LikeStatus,
-        token: &str,
+        creds: &AuthCreds,
     ) -> Result<LikeStatus, ApiError> {
         let endpoint = match status {
             LikeStatus::Like => "like/like",
@@ -292,7 +318,7 @@ impl YtMusicClient {
             "context": self.context(),
             "target": { "videoId": video_id }
         });
-        let _ = self.post_innertube(endpoint, body, Some(token)).await?;
+        let _ = self.post_innertube(endpoint, body, Some(creds)).await?;
         Ok(status)
     }
 

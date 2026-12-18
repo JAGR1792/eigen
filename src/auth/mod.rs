@@ -23,6 +23,7 @@ const DEFAULT_SCOPES: &str = "openid email profile https://www.googleapis.com/au
 
 const KEYRING_SERVICE: &str = "dev.eigen.pear_port";
 const KEYRING_ACCOUNT: &str = "google_oauth_session";
+const KEYRING_BROWSER_ACCOUNT: &str = "ytm_browser_session";
 
 /// Configuración del cliente OAuth (Aplicación de escritorio en Google Cloud Console).
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -38,12 +39,14 @@ impl OAuthConfig {
     pub fn from_env() -> Result<Self, AuthError> {
         let client_id = std::env::var("GOOGLE_OAUTH_CLIENT_ID")
             .ok()
+            .or_else(|| option_env!("GOOGLE_OAUTH_CLIENT_ID").map(str::to_string))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .ok_or(AuthError::MissingClientId)?;
 
         let client_secret = std::env::var("GOOGLE_OAUTH_CLIENT_SECRET")
             .ok()
+            .or_else(|| option_env!("GOOGLE_OAUTH_CLIENT_SECRET").map(str::to_string))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
@@ -52,6 +55,119 @@ impl OAuthConfig {
             client_secret,
             scopes: DEFAULT_SCOPES.to_string(),
         })
+    }
+}
+
+/// Sesión de YouTube Music extraída del navegador del usuario (`SAPISIDHASH`).
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct BrowserSession {
+    pub cookie_header: String,
+    pub sapisid: String,
+    #[zeroize(skip)]
+    pub account_name: Option<String>,
+}
+
+/// Calcula el header `Authorization: SAPISIDHASH <ts>_<sha1>` exigido por InnerTube.
+pub fn sapisid_hash(sapisid: &str) -> String {
+    use sha1::Digest as _;
+    let ts = now_epoch_secs();
+    let mut hasher = sha1::Sha1::new();
+    hasher.update(format!("{ts} {sapisid} https://music.youtube.com").as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    format!("SAPISIDHASH {ts}_{hex}")
+}
+
+pub fn open_ytmusic_in_browser() -> Result<(), AuthError> {
+    open::that("https://music.youtube.com").map_err(|_| AuthError::BrowserLaunchFailed)
+}
+
+/// Escanea navegadores instalados en busca de una sesión activa de YouTube Music.
+pub fn scan_ytm_browser_session() -> Option<BrowserSession> {
+    let domains = vec!["music.youtube.com".to_string(), "youtube.com".to_string()];
+    let loaders: [fn(Option<Vec<String>>) -> Option<Vec<rookie::enums::Cookie>>; 7] = [
+        |d| rookie::firefox(d).ok(),
+        |d| rookie::chromium(d).ok(),
+        |d| rookie::chrome(d).ok(),
+        |d| rookie::brave(d).ok(),
+        |d| rookie::edge(d).ok(),
+        |d| rookie::vivaldi(d).ok(),
+        |d| rookie::opera(d).ok(),
+    ];
+
+    for loader in loaders {
+        let Some(cookies) = loader(Some(domains.clone())) else {
+            continue;
+        };
+        if let Some(session) = browser_session_from_cookies(&cookies) {
+            return Some(session);
+        }
+    }
+    None
+}
+
+fn browser_session_from_cookies(cookies: &[rookie::enums::Cookie]) -> Option<BrowserSession> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut sapisid: Option<String> = None;
+
+    for c in cookies {
+        if c.name.is_empty() || c.value.is_empty() {
+            continue;
+        }
+        if c.name == "SAPISID" || c.name == "__Secure-3PAPISID" {
+            sapisid = Some(c.value.clone());
+        }
+        if !pairs.iter().any(|(k, _)| k == &c.name) {
+            pairs.push((c.name.clone(), c.value.clone()));
+        }
+    }
+
+    let sapisid = sapisid?;
+    let cookie_header = pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    Some(BrowserSession {
+        cookie_header,
+        sapisid,
+        account_name: None,
+    })
+}
+
+pub fn save_browser_session(session: &BrowserSession) -> Result<(), AuthError> {
+    let entry = Entry::new(KEYRING_SERVICE, KEYRING_BROWSER_ACCOUNT)
+        .map_err(|e| AuthError::Storage(e.to_string()))?;
+    let json = serde_json::to_string(session).map_err(|e| AuthError::Storage(e.to_string()))?;
+    entry
+        .set_password(&json)
+        .map_err(|e| AuthError::Storage(e.to_string()))
+}
+
+pub fn load_browser_session() -> Result<Option<BrowserSession>, AuthError> {
+    let entry = Entry::new(KEYRING_SERVICE, KEYRING_BROWSER_ACCOUNT)
+        .map_err(|e| AuthError::Storage(e.to_string()))?;
+    match entry.get_password() {
+        Ok(raw) => {
+            let parsed =
+                serde_json::from_str(&raw).map_err(|e| AuthError::Storage(e.to_string()))?;
+            Ok(Some(parsed))
+        }
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(AuthError::Storage(e.to_string())),
+    }
+}
+
+pub fn delete_browser_session() -> Result<(), AuthError> {
+    let entry = Entry::new(KEYRING_SERVICE, KEYRING_BROWSER_ACCOUNT)
+        .map_err(|e| AuthError::Storage(e.to_string()))?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(AuthError::Storage(e.to_string())),
     }
 }
 
@@ -572,6 +688,15 @@ mod tests {
             parse_callback_target("/callback?state=s1", "s1"),
             Err(AuthError::MissingAuthorizationCode)
         );
+    }
+
+    #[test]
+    fn sapisid_hash_has_expected_format() {
+        let h = sapisid_hash("test_sapisid_value");
+        assert!(h.starts_with("SAPISIDHASH "));
+        let parts: Vec<&str> = h.trim_start_matches("SAPISIDHASH ").split('_').collect();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1].len(), 40);
     }
 
     #[test]
