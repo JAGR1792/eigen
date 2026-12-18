@@ -89,7 +89,33 @@ pub fn apply_theme(ctx: &egui::Context) {
     style.spacing.window_margin = Margin::same(16.0);
     style.spacing.scroll.bar_width = 6.0;
 
+    install_cjk_fallback_fonts(ctx);
     ctx.set_style(style);
+}
+
+fn install_cjk_fallback_fonts(ctx: &egui::Context) {
+    let candidates = [
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "cjk_fallback".to_owned(),
+                egui::FontData::from_owned(bytes),
+            );
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                family.push("cjk_fallback".to_owned());
+            }
+            ctx.set_fonts(fonts);
+            break;
+        }
+    }
 }
 
 pub fn extract_ambient_color(bytes: &[u8]) -> Option<AmbientColor> {

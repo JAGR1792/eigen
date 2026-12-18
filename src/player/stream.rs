@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::auth;
 use crate::error::PlayerError;
+use crate::ytmusic::AuthCreds;
 
 pub const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -216,7 +218,7 @@ fn build_resolved(f: &Value, client: InnerTubePlayerClient) -> ResolvedStream {
 
 pub async fn resolve_and_cache(
     video_id: &str,
-    access_token: Option<&str>,
+    creds: Option<&AuthCreds>,
 ) -> Result<PathBuf, PlayerError> {
     if !valid_video_id(video_id) {
         return Err(PlayerError::InvalidVideoId);
@@ -231,13 +233,13 @@ pub async fn resolve_and_cache(
 
     let http = reqwest::Client::builder()
         .http1_only()
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| PlayerError::Download(e.to_string()))?;
 
     let dl_http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| PlayerError::Download(e.to_string()))?;
 
@@ -245,16 +247,39 @@ pub async fn resolve_and_cache(
         reason: "sin respuesta".into(),
     };
 
-    for client in InnerTubePlayerClient::CASCADE {
+    // Con sesión autenticada, AndroidVr y Android evitan el límite PO-token de iOS.
+    let order = if creds.is_some() {
+        [
+            InnerTubePlayerClient::AndroidVr,
+            InnerTubePlayerClient::Android,
+            InnerTubePlayerClient::Ios,
+            InnerTubePlayerClient::TvEmbedded,
+        ]
+    } else {
+        InnerTubePlayerClient::CASCADE
+    };
+
+    for client in order {
         let mut req = http
             .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .header("user-agent", client.user_agent())
             .header("x-youtube-client-name", client.client_id_header())
             .header("x-youtube-client-version", client.client_version())
             .json(&client.payload(video_id));
-        if let Some(tok) = access_token {
+        if let Some(c) = creds {
             if client != InnerTubePlayerClient::TvEmbedded {
-                req = req.bearer_auth(tok);
+                match c {
+                    AuthCreds::Bearer(tok) => {
+                        req = req.bearer_auth(tok);
+                    }
+                    AuthCreds::Browser { cookie, sapisid } => {
+                        req = req
+                            .header("cookie", cookie)
+                            .header("authorization", auth::sapisid_hash(sapisid))
+                            .header("x-origin", "https://music.youtube.com")
+                            .header("x-goog-authuser", "0");
+                    }
+                }
             }
         }
         let Ok(resp) = req.send().await else {
@@ -265,29 +290,26 @@ pub async fn resolve_and_cache(
         };
         match candidate_streams(&payload, client) {
             Ok(streams) => {
-                for stream in streams {
+                // Probamos solo el mejor candidato de cada cliente para evitar esperas largas si el CDN da 403.
+                if let Some(stream) = streams.into_iter().next() {
                     match download_to_cache(&dl_http, &stream, &cache_file).await {
                         Ok(()) => {
                             prune_lru_cache(&cache_dir(), MAX_CACHE_BYTES, Some(&cache_file));
                             return Ok(cache_file);
                         }
-                        Err(e) => {
-                            last_err = e;
-                        }
+                        Err(e) => last_err = e,
                     }
                 }
             }
-            Err(e) => {
-                last_err = e;
-            }
+            Err(e) => last_err = e,
         }
     }
 
-    if access_token.is_none() {
+    if creds.is_none() {
         if let PlayerError::Download(ref msg) = last_err {
             if msg.contains("403") {
                 return Err(PlayerError::Unplayable {
-                    reason: "YouTube bloqueó la descarga completa sin sesión. Inicia sesión con Google en «Cuenta».".into(),
+                    reason: "YouTube bloqueó la descarga completa sin sesión. Inicia sesión en «Cuenta».".into(),
                 });
             }
         }

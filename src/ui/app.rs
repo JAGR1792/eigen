@@ -236,10 +236,6 @@ impl PearRustApp {
         app
     }
 
-    fn access_token(&self) -> Option<String> {
-        self.tokens.as_ref().map(|t| t.access_token.clone())
-    }
-
     fn active_creds(&self) -> Option<AuthCreds> {
         if let Some(t) = &self.tokens {
             return Some(AuthCreds::Bearer(t.access_token.clone()));
@@ -658,13 +654,17 @@ impl PearRustApp {
         }
 
         let tx = self.tx.clone();
-        let tok = self.access_token();
+        let creds = self.active_creds();
+        let next_id = self.queue.get(idx + 1).map(|t| t.id.clone());
         self.rt.spawn(async move {
-            let result = stream::resolve_and_cache(&track.id, tok.as_deref())
+            let result = stream::resolve_and_cache(&track.id, creds.as_ref())
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(BgMsg::TrackPrepared { track, result });
             ctx.request_repaint();
+            if let Some(nid) = next_id {
+                let _ = stream::resolve_and_cache(&nid, creds.as_ref()).await;
+            }
         });
     }
 
@@ -1181,19 +1181,29 @@ impl PearRustApp {
                         );
                     } else {
                         for pl in lists {
-                            if ui
-                                .add_sized(
-                                    [ui.available_width(), 30.0],
-                                    Button::new(
-                                        RichText::new(&pl.title)
-                                            .size(12.5)
-                                            .color(DARK.text_secondary),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                                )
-                                .clicked()
-                            {
+                            let resp = Frame::none()
+                                .fill(if self.route == Route::Playlist(pl.id.clone()) {
+                                    DARK.pill
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .rounding(Rounding::same(6.0))
+                                .inner_margin(Margin::symmetric(8.0, 6.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&pl.title)
+                                                .size(12.5)
+                                                .color(DARK.text_secondary),
+                                        )
+                                        .truncate(),
+                                    );
+                                })
+                                .response
+                                .interact(Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.clicked() {
                                 self.navigate(Route::Playlist(pl.id), ctx);
                             }
                         }
@@ -1711,6 +1721,9 @@ impl PearRustApp {
             ui.spinner();
             return;
         };
+        if !pl.thumbnail.is_empty() {
+            self.request_cover(&pl.id, &pl.thumbnail, true, ctx.clone());
+        }
         ui.horizontal(|ui| {
             self.draw_cover(ui, &pl.id, 130.0, false);
             ui.add_space(16.0);
@@ -1892,20 +1905,17 @@ impl PearRustApp {
             )
         } else {
             let bg = theme::placeholder_color(id);
-            Frame::none()
-                .fill(bg)
-                .rounding(rounding)
-                .show(ui, |ui| {
-                    ui.set_min_size(Vec2::splat(size));
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new("♪")
-                                .size((size * 0.35).max(14.0))
-                                .color(DARK.text_muted),
-                        );
-                    });
-                })
-                .response
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(rect, rounding, bg);
+            p.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "♪",
+                egui::FontId::proportional((size * 0.35).max(14.0)),
+                DARK.text_muted,
+            );
+            resp
         }
     }
 }
