@@ -10,12 +10,14 @@ use serde_json::{json, Value};
 
 use crate::auth;
 use crate::error::PlayerError;
+use crate::player::cipher;
 use crate::ytmusic::AuthCreds;
 
 pub const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InnerTubePlayerClient {
+    WebRemix,
     Tv,
     Ios,
     AndroidVr,
@@ -31,8 +33,16 @@ impl InnerTubePlayerClient {
         Self::TvEmbedded,
     ];
 
+    fn endpoint_url(self) -> &'static str {
+        match self {
+            Self::WebRemix => "https://music.youtube.com/youtubei/v1/player?prettyPrint=false",
+            _ => "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        }
+    }
+
     fn client_name(self) -> &'static str {
         match self {
+            Self::WebRemix => "WEB_REMIX",
             Self::Tv => "TVHTML5",
             Self::Ios => "IOS",
             Self::AndroidVr => "ANDROID_VR",
@@ -43,6 +53,7 @@ impl InnerTubePlayerClient {
 
     fn client_version(self) -> &'static str {
         match self {
+            Self::WebRemix => "1.20241127.01.00",
             Self::Tv => "7.20241127.14.00",
             Self::Ios => "20.10.4",
             Self::AndroidVr => "1.60.19",
@@ -53,6 +64,7 @@ impl InnerTubePlayerClient {
 
     fn client_id_header(self) -> &'static str {
         match self {
+            Self::WebRemix => "67",
             Self::Tv => "7",
             Self::Ios => "5",
             Self::AndroidVr => "28",
@@ -63,6 +75,7 @@ impl InnerTubePlayerClient {
 
     fn user_agent(self) -> &'static str {
         match self {
+            Self::WebRemix => "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             Self::Tv | Self::TvEmbedded => {
                 "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
             }
@@ -72,7 +85,7 @@ impl InnerTubePlayerClient {
         }
     }
 
-    fn payload(self, video_id: &str) -> Value {
+    fn payload(self, video_id: &str, sts: Option<&str>) -> Value {
         let mut client = json!({
             "clientName": self.client_name(),
             "clientVersion": self.client_version(),
@@ -80,7 +93,7 @@ impl InnerTubePlayerClient {
             "gl": "US"
         });
         match self {
-            Self::Tv => {}
+            Self::WebRemix | Self::Tv => {}
             Self::Ios => {
                 client["deviceMake"] = json!("Apple");
                 client["deviceModel"] = json!("iPhone16,2");
@@ -108,6 +121,13 @@ impl InnerTubePlayerClient {
             "contentCheckOk": true,
             "racyCheckOk": true
         });
+        if let Some(s) = sts {
+            if let Ok(n) = s.parse::<u64>() {
+                body["playbackContext"] = json!({
+                    "contentPlaybackContext": { "signatureTimestamp": n }
+                });
+            }
+        }
         if self == Self::TvEmbedded {
             body["context"]["thirdParty"] = json!({ "embedUrl": "https://music.youtube.com/" });
         }
@@ -209,6 +229,77 @@ pub fn candidate_streams(
     })
 }
 
+fn decipher_candidates(
+    payload: &Value,
+    client: InnerTubePlayerClient,
+    player_cipher: &cipher::PlayerCipher,
+) -> Result<Vec<ResolvedStream>, PlayerError> {
+    let adaptive = payload
+        .pointer("/streamingData/adaptiveFormats")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let muxed = payload
+        .pointer("/streamingData/formats")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut out = Vec::new();
+    for target in [140u64, 251, 139, 250, 249] {
+        if let Some(f) = adaptive
+            .iter()
+            .find(|f| f.get("itag").and_then(Value::as_u64) == Some(target))
+        {
+            if let Some(raw_cipher) = f
+                .get("signatureCipher")
+                .or_else(|| f.get("cipher"))
+                .and_then(Value::as_str)
+            {
+                if let Ok(url) = cipher::unpack_signature_cipher(raw_cipher, player_cipher) {
+                    out.push(ResolvedStream {
+                        url,
+                        user_agent: client.user_agent().to_string(),
+                        mime_type: f
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("audio/mp4")
+                            .to_string(),
+                        itag: target,
+                        client,
+                    });
+                }
+            }
+        }
+    }
+    for f in muxed {
+        if let Some(raw_cipher) = f
+            .get("signatureCipher")
+            .or_else(|| f.get("cipher"))
+            .and_then(Value::as_str)
+        {
+            if let Ok(url) = cipher::unpack_signature_cipher(raw_cipher, player_cipher) {
+                out.push(ResolvedStream {
+                    url,
+                    user_agent: client.user_agent().to_string(),
+                    mime_type: f
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("video/mp4")
+                        .to_string(),
+                    itag: f.get("itag").and_then(Value::as_u64).unwrap_or(18),
+                    client,
+                });
+            }
+        }
+    }
+    if out.is_empty() {
+        Err(PlayerError::SignatureCipherRequired)
+    } else {
+        Ok(out)
+    }
+}
+
 fn build_resolved(f: &Value, client: InnerTubePlayerClient) -> ResolvedStream {
     ResolvedStream {
         url: f.get("url").and_then(Value::as_str).unwrap_or_default().to_string(),
@@ -254,14 +345,14 @@ pub async fn resolve_and_cache(
         reason: "sin respuesta".into(),
     };
 
-    // Con cookies de navegador, TVHTML5 devuelve streams directos autenticados.
+    // Con cookies de navegador, WebRemix y TVHTML5 autentican con SAPISIDHASH.
     // Con Bearer OAuth, AndroidVr y Android evitan el límite PO-token de iOS.
     let order: Vec<InnerTubePlayerClient> = match creds {
         Some(AuthCreds::Browser { .. }) => vec![
+            InnerTubePlayerClient::WebRemix,
             InnerTubePlayerClient::Tv,
             InnerTubePlayerClient::Ios,
             InnerTubePlayerClient::AndroidVr,
-            InnerTubePlayerClient::Android,
         ],
         Some(AuthCreds::Bearer(_)) => vec![
             InnerTubePlayerClient::AndroidVr,
@@ -272,24 +363,34 @@ pub async fn resolve_and_cache(
         None => InnerTubePlayerClient::CASCADE.to_vec(),
     };
 
+    let player_cipher = cipher::cached_player_cipher(&http).await;
+    let sts = player_cipher.as_ref().and_then(|c| c.sts.as_deref());
+
     for client in order {
         let mut req = http
-            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .post(client.endpoint_url())
             .header("user-agent", client.user_agent())
             .header("x-youtube-client-name", client.client_id_header())
             .header("x-youtube-client-version", client.client_version())
-            .json(&client.payload(video_id));
+            .json(&client.payload(video_id, sts));
         if let Some(c) = creds {
             match c {
                 AuthCreds::Bearer(tok) if client != InnerTubePlayerClient::TvEmbedded => {
                     req = req.bearer_auth(tok);
                 }
-                AuthCreds::Browser { cookie, sapisid } if client == InnerTubePlayerClient::Tv => {
+                AuthCreds::Browser { cookie, sapisid }
+                    if matches!(client, InnerTubePlayerClient::WebRemix | InnerTubePlayerClient::Tv) =>
+                {
+                    let origin = if client == InnerTubePlayerClient::WebRemix {
+                        "https://music.youtube.com"
+                    } else {
+                        "https://www.youtube.com"
+                    };
                     req = req
                         .header("cookie", cookie)
                         .header("authorization", auth::sapisid_hash(sapisid))
-                        .header("origin", "https://www.youtube.com")
-                        .header("x-origin", "https://www.youtube.com")
+                        .header("origin", origin)
+                        .header("x-origin", origin)
                         .header("x-goog-authuser", "0");
                 }
                 _ => {}
@@ -301,9 +402,19 @@ pub async fn resolve_and_cache(
         let Ok(payload) = resp.json::<Value>().await else {
             continue;
         };
-        match candidate_streams(&payload, client) {
+        let resolved_list = match candidate_streams(&payload, client) {
+            Ok(list) => Ok(list),
+            Err(PlayerError::SignatureCipherRequired) => {
+                if let Some(ref c) = player_cipher {
+                    decipher_candidates(&payload, client, c)
+                } else {
+                    Err(PlayerError::SignatureCipherRequired)
+                }
+            }
+            Err(e) => Err(e),
+        };
+        match resolved_list {
             Ok(streams) => {
-                // Probamos solo el mejor candidato de cada cliente para evitar esperas largas si el CDN da 403.
                 if let Some(stream) = streams.into_iter().next() {
                     match download_to_cache(&dl_http, &stream, &cache_file).await {
                         Ok(()) => {

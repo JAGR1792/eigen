@@ -1,5 +1,6 @@
 //! Motor de reproducción de audio sobre GStreamer (`playbin` sin decodificación de vídeo).
 
+pub mod cipher;
 pub mod stream;
 
 use std::path::Path;

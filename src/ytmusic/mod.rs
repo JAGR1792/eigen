@@ -181,9 +181,17 @@ impl YtMusicClient {
     }
 
     pub async fn home(&self, creds: Option<&AuthCreds>) -> Result<Vec<Shelf>, ApiError> {
+        let (shelves, _) = self.home_with_moods(creds).await?;
+        Ok(shelves)
+    }
+
+    pub async fn home_with_moods(
+        &self,
+        creds: Option<&AuthCreds>,
+    ) -> Result<(Vec<Shelf>, Vec<String>), ApiError> {
         let body = json!({ "context": self.context(), "browseId": "FEmusic_home" });
         let val = self.post_innertube("browse", body, creds).await?;
-        Ok(parse_shelves(&val))
+        Ok((parse_shelves(&val), parse_home_moods(&val)))
     }
 
     pub async fn explore(&self, creds: Option<&AuthCreds>) -> Result<Vec<Shelf>, ApiError> {
@@ -332,6 +340,21 @@ impl YtMusicClient {
         }
         resp.bytes().await.ok().map(|b| b.to_vec())
     }
+}
+
+pub fn parse_home_moods(root: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let chips = root.pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/header/chipCloudRenderer/chips");
+    if let Some(arr) = chips.and_then(Value::as_array) {
+        for chip in arr {
+            if let Some(label) = text_runs(chip.pointer("/chipCloudChipRenderer/text")) {
+                if !out.contains(&label) {
+                    out.push(label);
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn parse_shelves(root: &Value) -> Vec<Shelf> {

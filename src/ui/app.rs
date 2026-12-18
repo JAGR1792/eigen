@@ -73,7 +73,7 @@ enum BgMsg {
         browser: Option<BrowserSession>,
         event: AuthUiEvent,
     },
-    HomeLoaded(Result<Vec<Shelf>, String>),
+    HomeLoaded(Result<(Vec<Shelf>, Vec<String>), String>),
     ExploreLoaded(Result<Vec<Shelf>, String>),
     LibraryLoaded {
         playlists: Result<Vec<CatalogItem>, String>,
@@ -123,6 +123,7 @@ pub struct PearRustApp {
     searching: bool,
     loading_page: bool,
     home_shelves: Vec<Shelf>,
+    home_moods: Vec<String>,
     explore_shelves: Vec<Shelf>,
     search_shelves: Vec<Shelf>,
     library_playlists: Vec<CatalogItem>,
@@ -197,6 +198,7 @@ impl PearRustApp {
             searching: false,
             loading_page: false,
             home_shelves: Vec::new(),
+            home_moods: Vec::new(),
             explore_shelves: Vec::new(),
             search_shelves: Vec::new(),
             library_playlists: Vec::new(),
@@ -491,7 +493,10 @@ impl PearRustApp {
         let creds = self.active_creds();
         let tx = self.tx.clone();
         self.rt.spawn(async move {
-            let res = ytm.home(creds.as_ref()).await.map_err(|e| e.to_string());
+            let res = ytm
+                .home_with_moods(creds.as_ref())
+                .await
+                .map_err(|e| e.to_string());
             let _ = tx.send(BgMsg::HomeLoaded(res));
             ctx.request_repaint();
         });
@@ -765,8 +770,9 @@ impl PearRustApp {
                 }
                 BgMsg::HomeLoaded(res) => {
                     self.loading_page = false;
-                    if let Ok(shelves) = res {
+                    if let Ok((shelves, moods)) = res {
                         self.home_shelves = shelves;
+                        self.home_moods = moods;
                     }
                 }
                 BgMsg::ExploreLoaded(res) => {
@@ -1563,6 +1569,27 @@ impl PearRustApp {
                 ScrollArea::vertical().show(ui, |ui| match self.route.clone() {
                     Route::Account => self.render_account_view(ui, ctx),
                     Route::Home => {
+                        if !self.home_moods.is_empty() {
+                            let moods = self.home_moods.clone();
+                            ScrollArea::horizontal().id_salt("home_moods").show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for mood in moods {
+                                        if ui
+                                            .add(
+                                                Button::new(RichText::new(&mood).size(13.0))
+                                                    .fill(DARK.pill)
+                                                    .rounding(Rounding::same(8.0)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.query = mood;
+                                            self.run_search(ctx.clone());
+                                        }
+                                    }
+                                });
+                            });
+                            ui.add_space(14.0);
+                        }
                         let shelves = self.home_shelves.clone();
                         self.render_shelves(ui, &shelves, ctx);
                     }
@@ -1860,36 +1887,41 @@ impl PearRustApp {
             .rounding(Rounding::same(10.0))
             .inner_margin(4.0)
             .show(ui, |ui| {
-                ui.set_width(164.0);
-                let cover_resp = self.draw_cover(ui, &item.id, 164.0, item.kind == ItemKind::Artist);
-                if cover_resp.hovered() {
-                    let p = ui.painter();
-                    p.rect_filled(
-                        cover_resp.rect,
-                        Rounding::same(if item.kind == ItemKind::Artist { 82.0 } else { 8.0 }),
-                        Color32::from_black_alpha(90),
-                    );
-                    let badge_center = cover_resp.rect.right_bottom() - vec2(24.0, 24.0);
-                    p.circle_filled(badge_center, 18.0, DARK.ytm_red);
-                    icons::draw_icon(
-                        p,
-                        Rect::from_center_size(badge_center, vec2(15.0, 15.0)),
-                        Icon::Play,
-                        Color32::WHITE,
-                    );
-                }
-                ui.add_space(6.0);
-                ui.add(egui::Label::new(RichText::new(&item.title).size(13.5).strong()).truncate());
-                if !item.subtitle.is_empty() {
+                ui.vertical(|ui| {
+                    ui.set_width(164.0);
+                    let cover_resp =
+                        self.draw_cover(ui, &item.id, 164.0, item.kind == ItemKind::Artist);
+                    if cover_resp.hovered() {
+                        let p = ui.painter();
+                        p.rect_filled(
+                            cover_resp.rect,
+                            Rounding::same(if item.kind == ItemKind::Artist { 82.0 } else { 8.0 }),
+                            Color32::from_black_alpha(90),
+                        );
+                        let badge_center = cover_resp.rect.right_bottom() - vec2(24.0, 24.0);
+                        p.circle_filled(badge_center, 18.0, DARK.ytm_red);
+                        icons::draw_icon(
+                            p,
+                            Rect::from_center_size(badge_center, vec2(15.0, 15.0)),
+                            Icon::Play,
+                            Color32::WHITE,
+                        );
+                    }
+                    ui.add_space(6.0);
                     ui.add(
-                        egui::Label::new(
-                            RichText::new(&item.subtitle)
-                                .size(12.0)
-                                .color(DARK.text_muted),
-                        )
-                        .truncate(),
+                        egui::Label::new(RichText::new(&item.title).size(13.5).strong()).truncate(),
                     );
-                }
+                    if !item.subtitle.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&item.subtitle)
+                                    .size(12.0)
+                                    .color(DARK.text_muted),
+                            )
+                            .truncate(),
+                        );
+                    }
+                });
             })
             .response
             .interact(Sense::click())
